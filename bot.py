@@ -112,6 +112,10 @@ class StreamOpenError(AudioError):
     """FFmpeg could not read the first audio packet."""
 
 
+class NoSongMatch(AudioError):
+    """SoundCloud returned no matching title."""
+
+
 def playback_error(exc: Exception) -> str:
     logger.warning("Playback failed (%s)", type(exc).__name__)
     if isinstance(exc, AudioError):
@@ -1268,7 +1272,7 @@ def matches_song(query: str, item: dict) -> bool:
     """Require all search terms and avoid unsolicited alternate versions."""
     words = music_words(query)
     title = music_words(item.get("title") or "")
-    versions = {"cover", "remix", "live", "instrumental", "karaoke", "slowed",
+    versions = {"cover", "remix", "edit", "bootleg", "live", "instrumental", "karaoke", "slowed",
                 "sped", "nightcore", "accelerating", "hour", "hours", "커버", "리믹스", "라이브", "반주"}
     if not words or not title or (set(title) & versions) - set(words):
         return False
@@ -1295,15 +1299,18 @@ def soundcloud_track(query: str) -> dict:
     """Resolve only public SoundCloud search results by numeric track ID."""
     words = music_words(query)
     if not words:
-        raise YouTubeLoginRequired()
+        raise NoSongMatch("SoundCloud에서 검색할 곡명을 입력해 주세요.")
     options = dict(ytdl_opts, socket_timeout=7, retries=1, extractor_retries=1,
                    format="bestaudio[protocol=https]/bestaudio/best")
     with yt_dlp.YoutubeDL(dict(options, extract_flat="in_playlist")) as search:
-        results = search.extract_info("scsearch5:" + " ".join(words)[:160], download=False)
+        results = search.extract_info("scsearch10:" + " ".join(words)[:160], download=False)
     candidates = [item for item in results.get("entries", []) if item and matches_song(query, item)]
+    logger.info("Audio: SoundCloud results=%d matches=%d", len(results["entries"]), len(candidates))
+    if not candidates:
+        raise NoSongMatch("SoundCloud에서 일치하는 곡을 찾지 못했어요. 가수와 원제목으로 검색해 주세요.")
     candidates.sort(key=lambda item: len(music_words(item["title"])))
     with yt_dlp.YoutubeDL(options) as player:
-        for item in candidates[:2]:
+        for item in candidates[:3]:
             track_id = str(item.get("id"))
             if not re.fullmatch(r"[0-9]+", track_id):
                 continue
@@ -1329,16 +1336,20 @@ def soundcloud_track(query: str) -> dict:
                 "duration": info.get("duration"),
                 "thumbnail": info.get("thumbnail"),
             }
-    raise YouTubeLoginRequired()
+    raise AudioError("SoundCloud에서 곡은 찾았지만 재생 가능한 전체 음원을 열 수 없어요.")
 
 
 async def resolve_soundcloud(query: str):
     """Resolve a public track without running YouTube's JavaScript runtime."""
     try:
         result = await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
+    except AudioError:
+        raise
+    except asyncio.TimeoutError as exc:
+        raise AudioError("SoundCloud 검색 시간이 초과됐어요.") from exc
     except Exception as exc:
         logger.warning("Audio: SoundCloud lookup failed (%s)", type(exc).__name__)
-        raise AudioError("SoundCloud에서 재생할 곡을 찾지 못했어요. 가수와 곡명을 확인해 주세요.") from exc
+        raise AudioError("SoundCloud에 음원 정보를 요청하는 중 오류가 발생했어요.") from exc
     logger.info("Audio: SoundCloud stream resolved")
     return result
 
@@ -1364,7 +1375,22 @@ async def extract_stream(url: str, *, title: str | None = None):
                 query = url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title
                 if not query:
                     query = await video_title(url)
-                return await resolve_soundcloud(query)
+                try:
+                    return await resolve_soundcloud(query)
+                except NoSongMatch:
+                    if not url.startswith("ytsearch1:"):
+                        raise
+                    # A localized query may differ from the original title.
+                    try:
+                        matches = await asyncio.wait_for(search_tracks(query, limit=1), 8)
+                    except (ValueError, asyncio.TimeoutError):
+                        matches = []
+                    if not matches or music_words(matches[0]["title"]) == music_words(query):
+                        raise
+                    logger.info("Audio: retrying SoundCloud with YouTube title")
+                    return await resolve_soundcloud(matches[0]["title"])
+            except AudioError:
+                raise
             except Exception as fallback_error:
                 logger.warning("SoundCloud fallback failed (%s)", type(fallback_error).__name__)
                 if isinstance(exc, asyncio.TimeoutError):

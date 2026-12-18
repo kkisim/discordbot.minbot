@@ -83,13 +83,28 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_required(self):
         error = RuntimeError("Sign in to confirm you’re not a bot. private details")
         with patch.object(bot.ytdl, "extract_info", side_effect=error), patch.object(
-            bot, "soundcloud_track", side_effect=ValueError("private details")
+            bot, "video_title", side_effect=ValueError("private details")
         ):
             with self.assertRaises(bot.YouTubeLoginRequired) as caught:
-                await bot.extract_stream("song")
+                await bot.extract_stream("https://youtu.be/pgXpM4l_MwI")
         message = bot.playback_error(caught.exception)
         self.assertIn("로그인", message)
         self.assertNotIn("private", message)
+
+    async def test_retry_localized_search_with_original_title(self):
+        with patch.object(bot.ytdl, "extract_info", side_effect=TimeoutError()), patch.object(
+            bot, "search_tracks", return_value=[{"title": "【Ado】 唱"}]
+        ), patch.object(bot, "soundcloud_track", side_effect=[
+            bot.NoSongMatch("no match"), {"title": "Ado - 唱"}
+        ]) as lookup:
+            result = await bot.extract_stream("아도 쇼")
+            lookup.assert_called_with("【Ado】 唱")
+            self.assertEqual(result["title"], "Ado - 唱")
+
+    async def test_no_match_is_not_login_error(self):
+        with patch.object(bot.yt_dlp.YoutubeDL, "extract_info", return_value={"entries": []}):
+            with self.assertRaises(bot.NoSongMatch):
+                await bot.extract_stream("sc: unknown")
 
     async def test_fallback_for_query_link_and_selection(self):
         error = RuntimeError("Sign in to confirm you're not a bot")
