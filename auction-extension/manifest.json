@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "민봇 · 메이플 옥션 조회",
+  "version": "1.0.0",
+  "description": "이 PC의 민봇과 연결해 웹 옥션 판매 매물만 검색합니다.",
+  "background": {"service_worker": "background.js"},
+  "permissions": ["alarms"],
+  "host_permissions": ["https://api.mskr.nexon.com/*"],
+  "action": {"default_title": "민봇 옥션 연결 다시 시도"}
+}

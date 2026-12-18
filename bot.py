@@ -48,6 +48,7 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import yt_dlp
+from src.utils.auction import AuctionBridge, AuctionError, listing_embed, owner_allowed
 
 def load_local_settings(path: Path):
     """Use the host environment directly when there is no local .env file."""
@@ -275,6 +276,7 @@ async def get_ocid(character_name: str) -> str:
 
 WORLDS = "스카니아 베라 루나 제니스 크로아 유니온 엘리시움 이노시스 레드 오로라 아케인 노바 에오스 핼리오스".split()
 WORLD_OPTIONS = [app_commands.Choice(name=w, value=w) for w in WORLDS]
+auction_bridge = AuctionBridge()
 PRICE_DB = Path(STATE_FILE).with_name("maple_prices.sqlite3")
 PRICE_API = os.getenv("MAPLE_PRICE_API_URL", "").strip()
 
@@ -2868,6 +2870,23 @@ async def slash_msotherstat(interaction: discord.Interaction, character_name: st
         await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
+@tree.command(name="실매물", description="봇 소유자 전용 · 웹 옥션에서 월드별 판매 매물과 장비 옵션을 검색합니다.")
+@app_commands.guild_only()
+@app_commands.choices(world=WORLD_OPTIONS)
+@app_commands.describe(world="200레벨 이상 캐릭터가 있는 월드", item_name="정확한 아이템 이름")
+async def live_auction(interaction: discord.Interaction, world: str, item_name: str):
+    """Query the owner's paired local browser. Never post a public result."""
+    if not owner_allowed(bot.application, interaction.user.id):
+        return await interaction.response.send_message("봇 소유자 전용 명령입니다.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        name, world = parse_auction(item_name, world)
+        rows = await auction_bridge.search(world, name)
+    except (ValueError, AuctionError) as exc:
+        return await interaction.followup.send(str(exc), ephemeral=True)
+    await interaction.followup.send(embed=listing_embed(world, name, rows), ephemeral=True)
+
+
 @tree.command(name="msauc", description="메이플 월드별 참고 시세 비교")
 @app_commands.guild_only()
 @app_commands.choices(world=WORLD_OPTIONS)
@@ -3150,6 +3169,13 @@ if __name__ == "__main__":
             await bot.login(token.strip())
             if bot.user.id != APPLICATION_ID:
                 raise SystemExit("Discord application ID mismatch")
-            await bot.connect()
+            try:
+                await auction_bridge.start(Path(__file__).parent / "auction-extension" / "pair.js")
+            except (OSError, ValueError) as exc:
+                logger.error("Auction bridge unavailable (%s)", type(exc).__name__)
+            try:
+                await bot.connect()
+            finally:
+                await auction_bridge.stop()
 
     asyncio.run(main())

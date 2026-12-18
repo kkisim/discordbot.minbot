@@ -3,6 +3,7 @@
 !.env.example
 bot_state.json
 maple_prices.sqlite3*
+/auction-extension/pair.js
 *.lnk
 __pycache__/
 .localdeps/
