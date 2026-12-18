@@ -1,4 +1,7 @@
 import os
+import re
+from pathlib import Path
+from dotenv import load_dotenv
 import asyncio
 import json
 from datetime import datetime, timedelta
@@ -16,10 +19,14 @@ from discord import app_commands
 import yt_dlp
 
 # 메시지 내용 읽기 허용
+load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
+APPLICATION_ID = int(os.getenv("APPLICATION_ID", "1583421239026786367"))
+
 intents = discord.Intents.default()
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, application_id=APPLICATION_ID,
+                   allowed_mentions=discord.AllowedMentions.none())
 tree = bot.tree
 synced = False  # 앱 커맨드 동기화 여부
 
@@ -41,7 +48,6 @@ LOL_DEFAULT_REGION = os.getenv("LOL_DEFAULT_REGION", "kr").lower()
 ytdl_opts = {
     "format": "bestaudio[ext=webm][abr>=192]/bestaudio[abr>=160]/bestaudio/best",
     "quiet": True,
-    "nocheckcertificate": True,
     "noplaylist": True,
     "default_search": "ytsearch",
     # SABR 피하기 + JS 런타임 경고 완화용
@@ -184,7 +190,7 @@ async def nexon_get(endpoint: str, params: dict) -> dict:
     headers = {"x-nxopen-api-key": NEXON_API_KEY}
     url = f"https://open.api.nexon.com{endpoint}"
     async with aiohttp.ClientSession(headers=headers) as session:
-        async with session.get(url, params=params, timeout=10) as resp:
+        async with session.get(url, params=params, timeout=10, allow_redirects=False) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise ValueError(f"API 오류 {resp.status}: {text}")
@@ -215,7 +221,7 @@ async def fc_get(endpoint: str, params: dict) -> dict:
     headers = {"x-nxopen-api-key": FIFA_API_KEY}
     url = f"https://open.api.nexon.com{endpoint}"
     async with aiohttp.ClientSession(headers=headers) as session:
-        async with session.get(url, params=params, timeout=10) as resp:
+        async with session.get(url, params=params, timeout=10, allow_redirects=False) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise ValueError(f"API 오류 {resp.status}: {text}")
@@ -319,7 +325,9 @@ QUEUE_NAME = {
 
 def resolve_riot_hosts(region: str | None) -> tuple[str, str]:
     platform = (region or LOL_DEFAULT_REGION or "kr").lower()
-    routing = RIOT_ROUTE_BY_PLATFORM.get(platform, "asia")
+    if platform not in RIOT_ROUTE_BY_PLATFORM:
+        raise ValueError("Unsupported Riot region")
+    routing = RIOT_ROUTE_BY_PLATFORM[platform]
     return platform, routing
 
 
@@ -331,7 +339,7 @@ async def riot_get(path: str, region: str | None, *, use_routing: bool, params: 
     url = f"https://{host}.api.riotgames.com{path}"
     headers = {"X-Riot-Token": RIOT_API_KEY}
     async with aiohttp.ClientSession(headers=headers) as session:
-        async with session.get(url, params=params, timeout=10) as resp:
+        async with session.get(url, params=params, timeout=10, allow_redirects=False) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise ValueError(f"API 오류 {resp.status}: {text}")
@@ -421,7 +429,7 @@ async def fetch_lol_recent(summoner_name: str, region: str | None = None) -> dic
             if parsed:
                 summaries.append(parsed)
         except Exception as exc:
-            summaries.append({"match_id": mid, "win": False, "queue_name": "조회 실패", "champion": str(exc), "kills": 0, "deaths": 0, "assists": 0, "kda": "?", "duration_text": "-"})
+            summaries.append({"match_id": mid, "win": False, "queue_name": "조회 실패", "champion": "?", "kills": 0, "deaths": 0, "assists": 0, "kda": "?", "duration_text": "-"})
 
     return {
         "platform": platform,
@@ -558,8 +566,7 @@ async def on_ready():
         except Exception:
             pass
         synced = True
-    # 패널 상태 주기적 검사 시작
-    bot.loop.create_task(panel_watcher())
+        bot.loop.create_task(panel_watcher())
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
 
 
@@ -651,7 +658,7 @@ async def ms_basic(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{name} 기본 정보", description=desc, color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msstat", aliases=["능력치"])
@@ -668,7 +675,7 @@ async def ms_stat(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 종합 능력치", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="mspop", aliases=["인기도"])
@@ -684,7 +691,7 @@ async def ms_pop(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 인기도", description=f"인기도: {value}", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msequip", aliases=["장비"])
@@ -707,7 +714,7 @@ async def ms_equip(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 장착 장비 (상위 10)", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msskill", aliases=["스킬"])
@@ -724,7 +731,7 @@ async def ms_skill(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 스킬 (상위 10)", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msauc", aliases=["경매"])
@@ -745,7 +752,7 @@ async def ms_auction(ctx, *, item_name: str):
         if "OPENAPI00004" in msg or "valid parameter" in msg:
             await ctx.send("조회 실패: 아이템명을 정확히 입력해 주세요. 예) !경매 몽환의 벨트")
         else:
-            await ctx.send(f"조회 실패: {exc}")
+            await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msbeauty", aliases=["헤어성형"])
@@ -766,7 +773,7 @@ async def ms_beauty(ctx, *, character_name: str):
         embed.add_field(name="피부", value=skin, inline=False)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msandroid", aliases=["안드로이드"])
@@ -787,7 +794,7 @@ async def ms_android(ctx, *, character_name: str):
         embed.add_field(name="성형", value=face, inline=True)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="mspet", aliases=["펫"])
@@ -806,7 +813,7 @@ async def ms_pet(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 펫 정보", description="\n".join(lines) or "펫 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="mslink", aliases=["링크스킬"])
@@ -823,7 +830,7 @@ async def ms_link(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 링크 스킬", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msvmatrix", aliases=["브이매트릭스"])
@@ -840,7 +847,7 @@ async def ms_vmatrix(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} V매트릭스", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="mshexa", aliases=["헥사"])
@@ -857,7 +864,7 @@ async def ms_hexa(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} HEXA 코어", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="mshexastat", aliases=["헥사스탯"])
@@ -876,7 +883,7 @@ async def ms_hexastat(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} HEXA 스탯", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msdojo", aliases=["무릉"])
@@ -897,7 +904,7 @@ async def ms_dojo(ctx, *, character_name: str):
         embed.add_field(name="기록", value=f"{time_val}초", inline=True)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="msotherstat", aliases=["기타스탯"])
@@ -914,7 +921,7 @@ async def ms_otherstat(ctx, *, character_name: str):
         embed = discord.Embed(title=f"{character_name} 기타 능력치", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 # FC Online
@@ -934,7 +941,7 @@ async def fc_basic(ctx, *, nickname: str):
         embed = discord.Embed(title=f"{nickname} 기본 정보", description=desc, color=0x3498DB)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fcmax", aliases=["피파등급"])
@@ -953,7 +960,7 @@ async def fc_max(ctx, *, nickname: str):
         embed = discord.Embed(title=f"{nickname} 역대 최고 등급", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fcmatch", aliases=["피파경기", "최근경기"])
@@ -988,7 +995,7 @@ async def fc_match(ctx, nickname: str, matchtype: str = "50"):
         embed = discord.Embed(title=f"{nickname} 최근 경기 (최대 5)", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fctrade", aliases=["피파거래"])
@@ -1033,7 +1040,7 @@ async def fc_trade(ctx, nickname: str, tradetype: str = "sell"):
         if "OPENAPI00004" in msg:
             await ctx.send("조회 실패: 닉네임을 확인하거나 거래 내역이 없는 경우일 수 있습니다. tradetype은 sell/buy만 지원하며, 없으면 자동 재시도합니다.")
         else:
-            await ctx.send(f"조회 실패: {exc}")
+            await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fcmatchdetail", aliases=["피파전적"])
@@ -1074,7 +1081,7 @@ async def fc_matchdetail(ctx, nickname: str, matchtype: str = "50"):
         )
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fcplayer", aliases=["선수검색"])
@@ -1096,7 +1103,7 @@ async def fc_player(ctx, *, name: str):
             embed.set_thumbnail(url=fc_player_image(first_spid))
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="fcmeta", aliases=["피파메타"])
@@ -1130,7 +1137,7 @@ async def fc_meta(ctx, meta_type: str = "matchtype"):
         embed = discord.Embed(title=f"FC 메타 ({meta_type})", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 # LoL recent matches (Riot API)
@@ -1148,7 +1155,7 @@ async def lol_recent(ctx, *, summoner_name: str):
         embed = build_lol_embed(summary)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
 
 
 @bot.command(name="수민")
@@ -1166,15 +1173,31 @@ async def su_min(ctx):
         embed = build_lol_embed(summary)
         await ctx.send(embed=embed)
     except Exception as exc:
-        await ctx.send(f"조회 실패: {exc}")
+        await ctx.send(f"조회 실패.")
+
+
+def youtube_query(value: str) -> str:
+    """Only send canonical video links or explicit searches to yt-dlp."""
+    value = value.strip()
+    match = re.fullmatch(
+        r"https?://(?:(?:(?:www|m|music)\.)?youtube\.com/"
+        r"(?:watch\?v=|shorts/|live/|embed/)|youtu\.be/)"
+        r"([A-Za-z0-9_-]{11})(?:[?&#].*)?", value, re.ASCII | re.I,
+    )
+    if match:
+        return "https://www.youtube.com/watch?v=" + match[1]
+    if not value or "://" in value or value.startswith("//"):
+        raise ValueError("Expected YouTube URL or search text")
+    return "ytsearch1:" + value
 
 
 async def extract_stream(url: str):
+    url = youtube_query(url)
     loop = asyncio.get_event_loop()
     try:
         info = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False))
     except Exception as exc:
-        raise ValueError(f"영상 정보를 불러오지 못했습니다: {exc}") from exc
+        raise ValueError(f"영상 정보를 불러오지 못했습니다.") from exc
 
     try:
         if "entries" in info:
@@ -1195,7 +1218,7 @@ async def extract_stream(url: str):
     except IndexError as exc:
         raise ValueError("재생할 항목을 찾지 못했습니다.") from exc
     except Exception as exc:
-        raise ValueError(f"스트림 추출 중 오류: {exc}") from exc
+        raise ValueError(f"스트림 추출 중 오류.") from exc
 
 
 async def search_tracks(query: str, limit: int = 7):
@@ -1203,7 +1226,7 @@ async def search_tracks(query: str, limit: int = 7):
     try:
         info = await loop.run_in_executor(None, lambda: ytdl.extract_info(f"ytsearch{limit}:{query}", download=False))
     except Exception as exc:
-        raise ValueError(f"검색 실패: {exc}") from exc
+        raise ValueError(f"검색 실패.") from exc
 
     entries = [e for e in (info.get("entries") or []) if e]
     results = []
@@ -1487,7 +1510,7 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
     current_track[guild.id] = track
 
     ffmpeg_opts = {
-        "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+        "before_options": "-nostdin -protocol_whitelist https,tls,tcp,crypto -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
         # volume 필터로 출력 음량 조절 (VOLUME_DB, 음수가 더 작음)
         "options": f"-vn -ac 2 -ar 48000 -b:a 192k -application audio -filter:a volume={VOLUME_DB}dB",
     }
@@ -1531,7 +1554,7 @@ async def handle_after(guild: discord.Guild, error: Exception | None):
             # 마지막에 재생한 채널 정보를 알 수 없으므로 길드 기본 시스템 채널이 있으면 거기로 보냄
             channel = guild.system_channel
             if channel:
-                await channel.send(f"재생 중 오류: {error}")
+                await channel.send(f"재생 중 오류.")
         except Exception:
             pass
     if voice and not voice.is_playing() and not voice.is_paused():
@@ -1614,7 +1637,7 @@ async def play(ctx, *, url: str):
         clear_search(ctx.guild.id)
         save_state()
     except Exception as exc:
-        return await ctx.send(f"재생에 실패했습니다: {exc}")
+        return await ctx.send(f"재생에 실패했습니다.")
 
 
 @bot.command()
@@ -1790,7 +1813,7 @@ async def search_cmd(ctx, *, query: str):
     try:
         results = await search_tracks(query, limit=5)
     except Exception as exc:
-        return await ctx.send(f"검색 실패: {exc}")
+        return await ctx.send(f"검색 실패.")
     search_cache[ctx.guild.id] = results
     embed = discord.Embed(title="검색 결과", description=f"`{query}`", color=0x57F287)
     for idx, item in enumerate(results[:5]):
@@ -1917,7 +1940,7 @@ async def slash_play(interaction: discord.Interaction, url: str):
         save_state()
     except Exception as exc:
         try:
-            await interaction.followup.send(f"재생에 실패했습니다: {exc}", ephemeral=True)
+            await interaction.followup.send(f"재생에 실패했습니다.", ephemeral=True)
         except Exception:
             pass
 
@@ -2089,7 +2112,7 @@ async def slash_search(interaction: discord.Interaction, query: str):
     try:
         results = await search_tracks(query, limit=5)
     except Exception as exc:
-        return await interaction.followup.send(f"검색 실패: {exc}", ephemeral=True)
+        return await interaction.followup.send(f"검색 실패.", ephemeral=True)
     search_cache[interaction.guild.id] = results
     embed = discord.Embed(title="검색 결과", description=f"`{query}`", color=0x57F287)
     for idx, item in enumerate(results[:5]):
@@ -2171,7 +2194,7 @@ async def slash_msbasic(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{name} 기본 정보", description=desc, color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msstat", description="메이플 종합 능력치 조회")
@@ -2186,7 +2209,7 @@ async def slash_msstat(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 종합 능력치", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="mspop", description="메이플 인기도 조회")
@@ -2200,7 +2223,7 @@ async def slash_mspop(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 인기도", description=f"인기도: {value}", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msequip", description="메이플 장착 장비 조회")
@@ -2221,7 +2244,7 @@ async def slash_msequip(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 장착 장비 (상위 10)", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msskill", description="메이플 스킬 조회")
@@ -2236,7 +2259,7 @@ async def slash_msskill(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 스킬 (상위 10)", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="mslink", description="메이플 링크 스킬 조회")
@@ -2251,7 +2274,7 @@ async def slash_mslink(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 링크 스킬", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="mspet", description="메이플 펫 정보 조회")
@@ -2268,7 +2291,7 @@ async def slash_mspet(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} 펫 정보", description="\n".join(lines) or "펫 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msandroid", description="메이플 안드로이드 정보 조회")
@@ -2287,7 +2310,7 @@ async def slash_msandroid(interaction: discord.Interaction, character_name: str)
         embed.add_field(name="성형", value=face, inline=True)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msbeauty", description="메이플 헤어/성형/피부 조회")
@@ -2306,7 +2329,7 @@ async def slash_msbeauty(interaction: discord.Interaction, character_name: str):
         embed.add_field(name="피부", value=skin, inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msvmatrix", description="메이플 V매트릭스 조회")
@@ -2321,7 +2344,7 @@ async def slash_msvmatrix(interaction: discord.Interaction, character_name: str)
         embed = discord.Embed(title=f"{character_name} V매트릭스", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="mshexa", description="메이플 HEXA 코어 조회")
@@ -2336,7 +2359,7 @@ async def slash_mshexa(interaction: discord.Interaction, character_name: str):
         embed = discord.Embed(title=f"{character_name} HEXA 코어", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="mshexastat", description="메이플 HEXA 스탯 조회")
@@ -2351,7 +2374,7 @@ async def slash_mshexastat(interaction: discord.Interaction, character_name: str
         embed = discord.Embed(title=f"{character_name} HEXA 스탯", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msdojo", description="메이플 무릉도장 기록 조회")
@@ -2370,7 +2393,7 @@ async def slash_msdojo(interaction: discord.Interaction, character_name: str):
         embed.add_field(name="기록", value=f"{time_val}초", inline=True)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msotherstat", description="메이플 기타 능력치 조회")
@@ -2385,7 +2408,7 @@ async def slash_msotherstat(interaction: discord.Interaction, character_name: st
         embed = discord.Embed(title=f"{character_name} 기타 능력치", description="\n".join(lines) or "데이터 없음", color=0x57F287)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="msauc", description="메이플 경매장 시세 조회")
@@ -2404,7 +2427,7 @@ async def slash_msauc(interaction: discord.Interaction, item_name: str):
         if "OPENAPI00004" in msg or "valid parameter" in msg:
             await interaction.followup.send("조회 실패: 아이템명을 정확히 입력해 주세요. 예) /msauc 몽환의 벨트", ephemeral=True)
         else:
-            await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+            await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 # ---------- FC Online Slash ----------
@@ -2426,7 +2449,7 @@ async def slash_fcbasic(interaction: discord.Interaction, nickname: str):
         embed = discord.Embed(title=f"{nickname} 기본 정보", description=desc, color=0x3498DB)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fcmax", description="FC 역대 최고 등급")
@@ -2441,7 +2464,7 @@ async def slash_fcmax(interaction: discord.Interaction, nickname: str):
         embed = discord.Embed(title=f"{nickname} 역대 최고 등급", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fcmatch", description="FC 최근 경기 ID 조회")
@@ -2474,7 +2497,7 @@ async def slash_fcmatch(interaction: discord.Interaction, nickname: str, matchty
         embed = discord.Embed(title=f"{nickname} 최근 경기 (최대 5)", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fctrade", description="FC 최근 거래 조회")
@@ -2517,7 +2540,7 @@ async def slash_fctrade(interaction: discord.Interaction, nickname: str, tradety
         if "OPENAPI00004" in msg:
             await interaction.followup.send("조회 실패: 닉네임을 확인하거나 거래 내역이 없는 경우일 수 있습니다. tradetype은 sell/buy만 지원하며, 없으면 자동 재시도합니다.", ephemeral=True)
         else:
-            await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+            await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fcmeta", description="FC 메타데이터 요약")
@@ -2548,7 +2571,7 @@ async def slash_fcmeta(interaction: discord.Interaction, meta_type: str = "match
         embed = discord.Embed(title=f"FC 메타 ({meta_type})", description="\n".join(lines) or "데이터 없음", color=0x3498DB)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fcmatchdetail", description="FC 최근 경기 결과 요약")
@@ -2585,7 +2608,7 @@ async def slash_fcmatchdetail(interaction: discord.Interaction, nickname: str, m
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="fcplayer", description="FC 선수 이름으로 검색")
@@ -2604,7 +2627,7 @@ async def slash_fcplayer(interaction: discord.Interaction, name: str):
             embed.set_thumbnail(url=fc_player_image(first_spid))
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.command(name="lol", description="롤 소환사 최근 5경기 요약을 보여줍니다.")
@@ -2618,16 +2641,16 @@ async def slash_lol(interaction: discord.Interaction, summoner_name: str, region
         embed = build_lol_embed(summary)
         await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(f"조회 실패: {exc}", ephemeral=True)
+        await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(f"오류가 발생했어요: {error}", ephemeral=True)
+            await interaction.followup.send(f"오류가 발생했어요.", ephemeral=True)
         else:
-            await interaction.response.send_message(f"오류가 발생했어요: {error}", ephemeral=True)
+            await interaction.response.send_message(f"오류가 발생했어요.", ephemeral=True)
     except Exception:
         pass
 
@@ -2648,4 +2671,12 @@ if __name__ == "__main__":
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise SystemExit("DISCORD_TOKEN 환경변수가 없습니다.")
-    bot.run(token)
+    async def main():
+        """Verify bot identity before connecting to the gateway."""
+        async with bot:
+            await bot.login(token.strip())
+            if bot.user.id != APPLICATION_ID:
+                raise SystemExit("Discord application ID mismatch")
+            await bot.connect()
+
+    asyncio.run(main())

@@ -1,1 +1,8 @@
 .env
+.env.*
+!.env.example
+bot_state.json
+*.lnk
+__pycache__/
+.localdeps/
+.venv/

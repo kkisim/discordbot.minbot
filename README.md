@@ -18,7 +18,7 @@ python -m venv .venv
 ```
 2) 패키지 설치
 ```
-pip install discord.py aiohttp yt-dlp
+python -m pip install -r requirements.txt
 ```
 3) .env 작성 후 실행
 ```
@@ -37,7 +37,7 @@ BOT_VOLUME_DB=-22
 MAX_QUEUE=30
 MAX_PER_USER=10
 CMD_COOLDOWN=2.0
-STATE_FILE=bot_state.json
+BOT_STATE_FILE=bot_state.json
 DELETE_COMMANDS=true
 ```
 
@@ -75,5 +75,7 @@ DELETE_COMMANDS=true
 
 ## 운영 팁
 - 패널 버튼은 슬래시/프리픽스 모두 사용 가능하며, 슬래시 응답은 기본 ephemeral
-- 상태 파일(STATE_FILE)을 볼륨 마운트하면 재시작 후에도 대기열과 반복/셔플 상태 유지
+- Railway에서는 Dockerfile로 워커 1개를 실행하고 Variables에 새 DISCORD_TOKEN을 등록합니다. 기본 앱 ID는 1583421239026786367입니다. Gateway 방식이므로 공개 키는 사용하지 않습니다.
+- Discord 개발자 포털의 Bot 설정에서 Message Content Intent를 켜야 합니다. 음악 재생에는 음성 채널 연결 및 발언 권한이 필요합니다.
+- 재배포 후 상태를 유지하려면 minbot 사용자가 쓸 수 있는 볼륨을 연결하고 BOT_STATE_FILE을 해당 경로로 지정합니다.
 - API 호출 실패 시 응답 메시지에 원인/가이드가 포함됨
