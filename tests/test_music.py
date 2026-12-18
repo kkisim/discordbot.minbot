@@ -7,12 +7,49 @@ import bot
 class MusicTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_required(self):
         error = RuntimeError("Sign in to confirm you’re not a bot. private details")
-        with patch.object(bot.ytdl, "extract_info", side_effect=error):
+        with patch.object(bot.ytdl, "extract_info", side_effect=error), patch.object(
+            bot, "soundcloud_track", side_effect=ValueError("private details")
+        ):
             with self.assertRaises(bot.YouTubeLoginRequired) as caught:
                 await bot.extract_stream("song")
         message = bot.playback_error(caught.exception)
         self.assertIn("로그인", message)
         self.assertNotIn("private", message)
+
+    async def test_fallback_for_query_link_and_selection(self):
+        error = RuntimeError("Sign in to confirm you're not a bot")
+        link = "https://youtu.be/DYbt8rmJT40"
+        with patch.object(bot.ytdl, "extract_info", side_effect=error), patch.object(
+            bot, "video_title", return_value="link song"
+        ) as metadata, patch.object(bot, "soundcloud_track", return_value={"title": "ok"}) as sc:
+            for url, title, expected in [
+                ("아이유 좋은날", None, "아이유 좋은날"),
+                (link, None, "link song"),
+                (link, "selected song", "selected song"),
+            ]:
+                result = await bot.extract_stream(url, title=title)
+                sc.assert_called_with(expected)
+                self.assertEqual(result["title"], "ok")
+            metadata.assert_awaited_once()
+
+    async def test_unrelated_failure_does_not_search(self):
+        with patch.object(bot.ytdl, "extract_info", side_effect=TimeoutError()), patch.object(
+            bot, "soundcloud_track"
+        ) as sc:
+            with self.assertRaises(ValueError):
+                await bot.extract_stream("song")
+            sc.assert_not_called()
+
+    def test_soundcloud_match_and_source(self):
+        song = {"id": "42", "title": "좋은 날", "uploader": "아이유"}
+        entries = [{"title": "좋은 날 remix", "uploader": "아이유", "id": "1"},
+                   {"title": "좋은 날", "uploader": "other", "id": "2"}, song]
+        with patch.object(bot.yt_dlp.YoutubeDL, "extract_info", side_effect=[
+            {"entries": entries}, dict(song, url="https://cf-media.sndcdn.com/song")
+        ]) as fetch:
+            result = bot.soundcloud_track("아이유 - 좋은 날 (Official MV)")
+            self.assertEqual(result["title"], "[SoundCloud] 좋은 날")
+            fetch.assert_called_with("https://api.soundcloud.com/tracks/42", download=False)
 
     async def test_search_and_resolve(self):
         video = {"id": "DYbt8rmJT40", "title": "song"}

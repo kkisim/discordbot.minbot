@@ -1,5 +1,6 @@
 import os
 import re
+import unicodedata
 from pathlib import Path
 from dotenv import load_dotenv
 import asyncio
@@ -62,7 +63,7 @@ class YouTubeLoginRequired(ValueError):
 
 def playback_error(exc: Exception) -> str:
     if isinstance(exc, YouTubeLoginRequired):
-        return "YouTube가 서버에 로그인 확인을 요구해 재생할 수 없어요."
+        return "YouTube 로그인 확인이 필요하고 SoundCloud에서도 재생 가능한 곡을 찾지 못했어요. 가수와 곡명을 함께 입력해 주세요."
     return "재생에 실패했습니다."
 
 
@@ -1198,14 +1199,96 @@ def youtube_query(value: str) -> str:
     return "ytsearch1:" + value
 
 
-async def extract_stream(url: str):
+def music_words(title: str) -> list[str]:
+    """Normalize punctuation and remove common video labels."""
+    title = unicodedata.normalize("NFKC", title).casefold()
+    title = re.sub(r"\b(?:official|music video|video|audio|lyrics?|mv|m/v|hd|4k|가사)\b", " ", title)
+    return re.findall(r"[^\W_]+", title)
+
+
+def matches_song(query: str, item: dict) -> bool:
+    """Require all search terms and avoid unsolicited alternate versions."""
+    words = music_words(query)
+    title = music_words(item.get("title") or "")
+    versions = {"cover", "remix", "live", "instrumental", "karaoke", "slowed",
+                "sped", "nightcore", "accelerating", "hour", "hours", "커버", "리믹스", "라이브", "반주"}
+    if not words or not title or (set(title) & versions) - set(words):
+        return False
+    available = title + music_words(item.get("uploader") or "")
+    compact = "".join(words)
+    return (set(words) <= set(available) and bool(set(words) & set(title))) or (
+        compact == "".join(title) or compact == "".join(available)
+        or compact == "".join(available[len(title):] + title)
+    )
+
+
+async def video_title(url: str) -> str:
+    """Read public metadata for a canonical YouTube link."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        async with session.get(
+            "https://www.youtube.com/oembed", params={"url": url, "format": "json"},
+            allow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            return (await response.json())["title"]
+
+
+def soundcloud_track(query: str) -> dict:
+    """Resolve only public SoundCloud search results by numeric track ID."""
+    words = music_words(query)
+    if not words:
+        raise YouTubeLoginRequired()
+    options = dict(ytdl_opts, socket_timeout=7, retries=1, extractor_retries=1,
+                   format="bestaudio[protocol=https]/bestaudio/best")
+    with yt_dlp.YoutubeDL(dict(options, extract_flat="in_playlist")) as search:
+        results = search.extract_info("scsearch5:" + " ".join(words)[:160], download=False)
+    candidates = [item for item in results.get("entries", []) if item and matches_song(query, item)]
+    candidates.sort(key=lambda item: len(music_words(item["title"])))
+    with yt_dlp.YoutubeDL(options) as player:
+        for item in candidates[:2]:
+            track_id = str(item.get("id"))
+            if not re.fullmatch(r"[0-9]+", track_id):
+                continue
+            try:
+                info = player.extract_info(
+                    f"https://api.soundcloud.com/tracks/{track_id}", download=False
+                )
+            except yt_dlp.utils.DownloadError:
+                continue
+            if not info or not matches_song(query, info):
+                continue
+            if not re.match(
+                r"https://[a-zA-Z0-9.-]+\.(?:sndcdn\.com|media-streaming\.soundcloud\.cloud)/",
+                info.get("url") or "",
+            ):
+                continue
+            if "preview" in (info.get("format_id") or "").lower():
+                continue
+            return {
+                "title": "[SoundCloud] " + info["title"][:180],
+                "url": info["url"],
+                "web_url": info.get("webpage_url"),
+                "duration": info.get("duration"),
+                "thumbnail": info.get("thumbnail"),
+            }
+    raise YouTubeLoginRequired()
+
+
+async def extract_stream(url: str, *, title: str | None = None):
     url = youtube_query(url)
     loop = asyncio.get_event_loop()
     try:
         info = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False))
     except Exception as exc:
         if "sign in to confirm" in str(exc).lower():
-            raise YouTubeLoginRequired() from exc
+            try:
+                query = url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title
+                if not query:
+                    query = await video_title(url)
+                return await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
+            except Exception as fallback_error:
+                logger.warning("SoundCloud fallback failed (%s)", type(fallback_error).__name__)
+                raise YouTubeLoginRequired() from fallback_error
         raise ValueError(f"영상 정보를 불러오지 못했습니다.") from exc
 
     try:
@@ -1426,7 +1509,7 @@ class SearchView(discord.ui.View):
 
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                base = await extract_stream(results[index]["url"])
+                base = await extract_stream(results[index]["url"], title=results[index]["title"])
             except ValueError as exc:
                 return await interaction.followup.send(playback_error(exc), ephemeral=True)
             track = {
@@ -1864,7 +1947,7 @@ async def choose_cmd(ctx, index: int):
         return await ctx.send(limit_err)
 
     try:
-        track = await extract_stream(results[index]["url"])
+        track = await extract_stream(results[index]["url"], title=results[index]["title"])
     except ValueError as exc:
         return await ctx.send(playback_error(exc))
     queue = get_queue(ctx.guild.id)
@@ -1952,6 +2035,7 @@ async def slash_play(interaction: discord.Interaction, url: str):
             await interaction.followup.send(f"대기열에 추가: {info['title']}", ephemeral=True)
         else:
             await start_playback(interaction.guild, voice)
+            await interaction.followup.send(f"재생 시작: {info['title']}", ephemeral=True)
         await update_panel(interaction.guild, channel=interaction.channel)
         clear_search(interaction.guild.id)
         save_state()
@@ -2167,7 +2251,7 @@ async def slash_choose(interaction: discord.Interaction, index: int):
 
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        track = await extract_stream(results[index]["url"])
+        track = await extract_stream(results[index]["url"], title=results[index]["title"])
     except ValueError as exc:
         return await interaction.followup.send(playback_error(exc), ephemeral=True)
     queue = get_queue(interaction.guild.id)
