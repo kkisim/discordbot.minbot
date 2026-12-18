@@ -1,10 +1,30 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import bot
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_packet_is_audio(self):
+        voice = MagicMock()
+        voice.guild.me.voice = None
+        with patch.object(bot.shutil, "which", return_value=None):
+            await bot.play_audio(voice)
+        source = voice.play.call_args.args[0]
+        try:
+            packet = source.read()
+            self.assertTrue(packet)
+            self.assertFalse(packet.startswith((b"OpusHead", b"OpusTags")))
+        finally:
+            source.cleanup()
+
+    async def test_muted_voice(self):
+        voice = MagicMock()
+        voice.guild.me.voice.mute = True
+        with self.assertRaises(bot.AudioError):
+            await bot.play_audio(voice)
+        voice.play.assert_not_called()
+
     async def test_login_required(self):
         error = RuntimeError("Sign in to confirm you’re not a bot. private details")
         with patch.object(bot.ytdl, "extract_info", side_effect=error), patch.object(
@@ -33,7 +53,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             metadata.assert_awaited_once()
 
     async def test_unrelated_failure_does_not_search(self):
-        with patch.object(bot.ytdl, "extract_info", side_effect=TimeoutError()), patch.object(
+        with patch.object(bot.ytdl, "extract_info", side_effect=ValueError()), patch.object(
             bot, "soundcloud_track"
         ) as sc:
             with self.assertRaises(ValueError):

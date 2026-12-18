@@ -1,6 +1,7 @@
 import os
 import re
 import unicodedata
+import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 import asyncio
@@ -49,6 +50,9 @@ LOL_DEFAULT_REGION = os.getenv("LOL_DEFAULT_REGION", "kr").lower()
 ytdl_opts = {
     "format": "bestaudio[ext=webm][abr>=192]/bestaudio[abr>=160]/bestaudio/best",
     "quiet": True,
+    "socket_timeout": 8,
+    "retries": 1,
+    "extractor_retries": 1,
     "noplaylist": True,
     "default_search": "ytsearch",
     "js_runtimes": {"deno": {}, "node": {}},
@@ -61,7 +65,14 @@ class YouTubeLoginRequired(ValueError):
     """YouTube declined an unauthenticated playback request."""
 
 
+class AudioError(RuntimeError):
+    """A safe audio failure message for the requester."""
+
+
 def playback_error(exc: Exception) -> str:
+    logger.warning("Playback failed (%s)", type(exc).__name__)
+    if isinstance(exc, AudioError):
+        return str(exc)
     if isinstance(exc, YouTubeLoginRequired):
         return "YouTube 로그인 확인이 필요하고 SoundCloud에서도 재생 가능한 곡을 찾지 못했어요. 가수와 곡명을 함께 입력해 주세요."
     return "재생에 실패했습니다."
@@ -1276,18 +1287,26 @@ def soundcloud_track(query: str) -> dict:
 
 async def extract_stream(url: str, *, title: str | None = None):
     url = youtube_query(url)
+    logger.info("Audio: resolving YouTube")
     loop = asyncio.get_event_loop()
     try:
-        info = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False))
+        info = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False)), 25
+        )
     except Exception as exc:
-        if "sign in to confirm" in str(exc).lower():
+        if "sign in to confirm" in str(exc).lower() or isinstance(exc, asyncio.TimeoutError):
+            logger.info("Audio: YouTube login or timeout, trying SoundCloud")
             try:
                 query = url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title
                 if not query:
                     query = await video_title(url)
-                return await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
+                result = await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
+                logger.info("Audio: SoundCloud stream resolved")
+                return result
             except Exception as fallback_error:
                 logger.warning("SoundCloud fallback failed (%s)", type(fallback_error).__name__)
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise AudioError("YouTube 응답이 늦고 SoundCloud 대체 재생도 실패했어요.") from fallback_error
                 raise YouTubeLoginRequired() from fallback_error
         raise ValueError(f"영상 정보를 불러오지 못했습니다.") from exc
 
@@ -1584,6 +1603,80 @@ async def update_panel(guild: discord.Guild, channel: discord.abc.Messageable | 
             panels.pop(guild.id, None)
 
 
+class BufferedOpus(discord.FFmpegOpusAudio):
+    """Keep the first packet for Discord after checking the decoder."""
+
+    first = None
+
+    def read(self):
+        if self.first is not None:
+            packet, self.first = self.first, None
+            return packet
+        packet = super().read()
+        while packet.startswith((b"OpusHead", b"OpusTags")):
+            packet = super().read()
+        return packet
+
+
+async def play_audio(voice, stream_url=None, after=None):
+    """Check speaking permissions and FFmpeg output before reporting playback."""
+    member = voice.guild.me
+    state = member.voice
+    if not voice.channel.permissions_for(member).speak or (state and (state.mute or state.suppress)):
+        raise AudioError("봇의 말하기 권한, 서버 음소거, 스테이지 발언 권한을 확인해 주세요.")
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            executable = get_ffmpeg_exe()
+        except (ImportError, RuntimeError) as exc:
+            raise AudioError("FFmpeg가 없어요. 최신 requirements.txt를 설치해 주세요.") from exc
+    tone = stream_url is None
+    logger.info("Audio: opening FFmpeg (%s)", "test" if tone else "music")
+    source = None
+    try:
+        source = BufferedOpus(
+            "sine=frequency=523:duration=2" if tone else stream_url,
+            executable=executable,
+            before_options="-nostdin -f lavfi" if tone else (
+                "-nostdin -rw_timeout 10000000 -protocol_whitelist https,tls,tcp,crypto "
+                "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+            ),
+            options="-vn -loglevel quiet" + ("" if tone else f" -filter:a volume={VOLUME_DB}dB"),
+        )
+        source.first = await asyncio.wait_for(asyncio.to_thread(source.read), 18)
+        if not source.first:
+            raise AudioError("FFmpeg에서 오디오가 나오지 않아요. /soundtest로 음성 출력을 확인해 주세요.")
+        voice.play(source, after=after)
+        logger.info("Audio: first Opus packet ready, Discord playback started")
+    except BaseException as exc:
+        if source is not None:
+            source.cleanup()
+        if isinstance(exc, AudioError) or not isinstance(exc, Exception):
+            raise
+        logger.warning("Audio: start failed (%s)", type(exc).__name__)
+        raise AudioError("오디오 시작 실패. 음성 연결과 FFmpeg 설치를 확인해 주세요.") from exc
+
+
+@tree.command(name="soundtest", description="외부 음원 없이 2초 동안 테스트 소리를 재생합니다.")
+@app_commands.guild_only()
+async def soundtest(interaction: discord.Interaction):
+    """Test the voice path without contacting a music provider."""
+    voice, err = enforce_voice_interaction(interaction, require_bot=False)
+    err = err or check_role_interaction(interaction) or check_cooldown(interaction.user.id)
+    if err:
+        return await interaction.response.send_message(err, ephemeral=True)
+    if voice and (voice.is_playing() or voice.is_paused()):
+        return await interaction.response.send_message("먼저 /stop으로 재생을 멈춰 주세요.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        voice = voice or await interaction.user.voice.channel.connect()
+        await play_audio(voice)
+        await interaction.followup.send("2초 테스트음을 시작했어요. 안 들리면 봇의 사용자 볼륨과 음소거를 확인해 주세요.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(playback_error(exc), ephemeral=True)
+
+
 async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
     queue = get_queue(guild.id)
     if not queue:
@@ -1604,19 +1697,11 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
         channel = bot.get_channel(channel_id)
     if channel is None:
         channel = voice.channel or guild.system_channel
-    current_track[guild.id] = track
-
-    ffmpeg_opts = {
-        "before_options": "-nostdin -protocol_whitelist https,tls,tcp,crypto -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-        # volume 필터로 출력 음량 조절 (VOLUME_DB, 음수가 더 작음)
-        "options": f"-vn -ac 2 -ar 48000 -b:a 192k -application audio -filter:a volume={VOLUME_DB}dB",
-    }
-    source = discord.FFmpegOpusAudio(stream_url, **ffmpeg_opts)
-
     def after_playback(error):
         bot.loop.call_soon_threadsafe(asyncio.create_task, handle_after(guild, error))
 
-    voice.play(source, after=after_playback)
+    await play_audio(voice, stream_url, after_playback)
+    current_track[guild.id] = track
     # 이전 재생 알림 삭제 후 새 알림(가능하면 기존 메시지를 재활용)
     await delete_track_message(guild.id)
     if not QUIET_NOTICE and channel:
