@@ -2,6 +2,8 @@ import os
 import re
 import unicodedata
 import shutil
+import math
+import struct
 from pathlib import Path
 import importlib.util
 import asyncio
@@ -75,7 +77,7 @@ panel_task = None
 MAX_QUEUE = int(os.getenv("MAX_QUEUE", "30"))  # 전체 대기열 제한
 MAX_PER_USER = int(os.getenv("MAX_PER_USER", "10"))  # 사용자별 대기열 제한
 ALLOWED_ROLE = os.getenv("ALLOWED_ROLE")  # 지정 시 해당 역할을 가진 유저만 제어
-VOLUME_DB = float(os.getenv("BOT_VOLUME_DB", "-22"))  # 기본 출력 게인(dB), 음량을 낮추려면 더 음수로
+VOLUME_DB = float(os.getenv("BOT_VOLUME_DB", "-9"))
 STATE_FILE = os.getenv("BOT_STATE_FILE", "bot_state.json")
 CMD_COOLDOWN = float(os.getenv("CMD_COOLDOWN", "2.0"))  # 초 단위, 0이면 해제
 DELETE_COMMANDS = os.getenv("DELETE_COMMANDS", "true").lower() in ("1", "true", "yes", "on")
@@ -1694,6 +1696,54 @@ async def update_panel(guild: discord.Guild, channel: discord.abc.Messageable | 
             panels.pop(guild.id, None)
 
 
+class TestTone(discord.AudioSource):
+    """Generate 100 stereo frames at 500 Hz without FFmpeg or network input."""
+
+    def __init__(self):
+        self.remaining = 100
+        self.frame = b"".join(
+            struct.pack("<hh", sample, sample)
+            for i in range(960)
+            for sample in [int(4100 * math.sin(math.tau * i / 96))]
+        )
+
+    def read(self):
+        if self.remaining <= 0:
+            return b""
+        self.remaining -= 1
+        return self.frame
+
+
+class BufferedPCM(discord.FFmpegPCMAudio):
+    """Leave Opus encoding to discord.py and measure the decoded signal."""
+
+    first = None
+    frames = 0
+    peak = 0
+
+    def read(self):
+        if self.first is not None:
+            packet, self.first = self.first, None
+            return packet
+        data = super().read()
+        if data:
+            self.frames += 1
+            if self.frames <= 500:
+                samples = memoryview(data).cast("h")
+                self.peak = max(self.peak, max(samples), -min(samples))
+                if self.frames in (50, 250, 500):
+                    logger.info("Audio: PCM frames=%d peak=%d/32768", self.frames, self.peak)
+        return data
+
+
+def pcm_available():
+    try:
+        discord.opus.Encoder.get_opus_version()
+        return True
+    except discord.opus.OpusNotLoaded:
+        return False
+
+
 class BufferedOpus(discord.FFmpegOpusAudio):
     """Keep the first packet for Discord after checking the decoder."""
 
@@ -1715,6 +1765,21 @@ async def play_audio(voice, stream_url=None, after=None):
     state = member.voice
     if not voice.channel.permissions_for(member).speak or (state and (state.mute or state.suppress)):
         raise AudioError("봇의 말하기 권한, 서버 음소거, 스테이지 발언 권한을 확인해 주세요.")
+    tone = stream_url is None
+    pcm = pcm_available()
+    initial_sequence = voice.sequence
+
+    def finished(error):
+        count = (voice.sequence - initial_sequence) % 65536
+        logger.info("Audio: finished packet attempts=%s error=%s", count,
+                    type(error).__name__ if error else "none")
+        if after:
+            after(error)
+
+    if tone and pcm:
+        logger.info("Audio: Python test tone (no FFmpeg)")
+        voice.play(TestTone(), after=finished)
+        return
     executable = shutil.which("ffmpeg")
     if not executable:
         try:
@@ -1722,11 +1787,12 @@ async def play_audio(voice, stream_url=None, after=None):
             executable = get_ffmpeg_exe()
         except (ImportError, RuntimeError) as exc:
             raise AudioError("FFmpeg가 없어요. 최신 requirements.txt를 설치해 주세요.") from exc
-    tone = stream_url is None
-    logger.info("Audio: opening FFmpeg (%s)", "test" if tone else "music")
+    logger.info("Audio: opening FFmpeg (%s, %s, gain=%s dB)", "test" if tone else "music",
+                "PCM" if pcm else "Opus", 0 if tone else VOLUME_DB)
     source = None
     try:
-        source = BufferedOpus(
+        decoder = BufferedPCM if pcm else BufferedOpus
+        source = decoder(
             "sine=frequency=523:duration=2" if tone else stream_url,
             executable=executable,
             before_options="-nostdin -f lavfi" if tone else (
@@ -1741,8 +1807,8 @@ async def play_audio(voice, stream_url=None, after=None):
                 raise EOFError
         except Exception as exc:
             raise StreamOpenError("음원을 열 수 없어요. /soundtest로 음성 출력을 확인해 주세요.") from exc
-        voice.play(source, after=after)
-        logger.info("Audio: first Opus packet ready, Discord playback started")
+        voice.play(source, after=finished)
+        logger.info("Audio: first frame ready, Discord playback started")
     except BaseException as exc:
         if source is not None:
             source.cleanup()

@@ -31,13 +31,13 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         failed, working = MagicMock(), MagicMock()
         failed.read.return_value = b""
         working.read.return_value = b"audio"
-        with patch.object(bot, "BufferedOpus", side_effect=[failed, working]), patch.object(
+        with patch.object(bot, "pcm_available", return_value=False), patch.object(bot, "BufferedOpus", side_effect=[failed, working]), patch.object(
             bot, "resolve_soundcloud", return_value=alternate
         ) as lookup:
             await bot.play_track(voice, track, None)
         failed.cleanup.assert_called_once()
         lookup.assert_awaited_once_with("artist song")
-        voice.play.assert_called_once_with(working, after=None)
+        self.assertIs(voice.play.call_args.args[0], working)
         self.assertEqual(track["title"], alternate["title"])
         self.assertEqual(track["requester_id"], 7)
 
@@ -63,7 +63,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_packet_is_audio(self):
         voice = MagicMock()
         voice.guild.me.voice = None
-        with patch.object(bot.shutil, "which", return_value=None):
+        with patch.object(bot, "pcm_available", return_value=False), patch.object(bot.shutil, "which", return_value=None):
             await bot.play_audio(voice)
         source = voice.play.call_args.args[0]
         try:
@@ -72,6 +72,21 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(packet.startswith((b"OpusHead", b"OpusTags")))
         finally:
             source.cleanup()
+
+    async def test_tone_without_ffmpeg(self):
+        voice = MagicMock()
+        voice.guild.me.voice = None
+        voice.sequence = 0
+        with patch.object(bot, "pcm_available", return_value=True), patch.object(bot.shutil, "which") as which:
+            await bot.play_audio(voice)
+            which.assert_not_called()
+        source = voice.play.call_args.args[0]
+        self.assertFalse(source.is_opus())
+        for _ in range(100):
+            frame = source.read()
+            self.assertEqual(len(frame), 3840)
+            self.assertTrue(any(frame))
+        self.assertEqual(source.read(), b"")
 
     async def test_muted_voice(self):
         voice = MagicMock()
