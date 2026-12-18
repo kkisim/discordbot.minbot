@@ -2,8 +2,12 @@ import os
 import re
 import unicodedata
 import shutil
+import shlex
 import math
 import struct
+import sqlite3
+from contextlib import closing
+from urllib.parse import urlsplit
 from pathlib import Path
 import importlib.util
 import asyncio
@@ -98,7 +102,11 @@ ytdl_opts = {
     "default_search": "ytsearch",
     "js_runtimes": {"deno": {}, "node": {}},
 }
-ytdl = yt_dlp.YoutubeDL(ytdl_opts)
+verify_youtube = os.getenv("MINBOT_VERIFY_YOUTUBE") == "1"
+ytdl = yt_dlp.YoutubeDL(
+    dict(ytdl_opts, check_formats=True, format="bestaudio/best", retries=0)
+    if verify_youtube else ytdl_opts
+)
 search_ytdl = yt_dlp.YoutubeDL({**ytdl_opts, "extract_flat": "in_playlist"})
 
 
@@ -134,7 +142,8 @@ current_track: dict[int, dict | None] = {}
 panels: dict[int, discord.Message] = {}
 repeat_mode: dict[int, str] = {}  # off|one|all
 shuffle_mode: dict[int, bool] = {}
-track_messages: dict[int, discord.Message] = {}
+panel_locks: dict[int, asyncio.Lock] = {}
+panel_state: dict[int, dict] = {}
 last_command_at: dict[int, float] = {}
 fc_spid_cache: list[dict] = []
 fc_season_cache: dict[int, str] = {}
@@ -234,15 +243,6 @@ def check_cooldown(user_id: int) -> str | None:
     return None
 
 
-async def delete_track_message(guild_id: int):
-    msg = track_messages.pop(guild_id, None)
-    if msg:
-        try:
-            await msg.delete()
-        except Exception:
-            pass
-
-
 async def maybe_delete_command(message: discord.Message):
     if not DELETE_COMMANDS:
         return
@@ -273,14 +273,90 @@ async def get_ocid(character_name: str) -> str:
     return ocid
 
 
-def maple_today():
-    # KST 기준 날짜(단순 +9h)
-    return (datetime.utcnow() + timedelta(hours=9)).date().isoformat()
+WORLDS = "스카니아 베라 루나 제니스 크로아 유니온 엘리시움 이노시스 레드 오로라 아케인 노바 에오스 핼리오스".split()
+WORLD_OPTIONS = [app_commands.Choice(name=w, value=w) for w in WORLDS]
+PRICE_DB = Path(STATE_FILE).with_name("maple_prices.sqlite3")
+PRICE_API = os.getenv("MAPLE_PRICE_API_URL", "").strip()
 
 
-def auction_params(item_name: str):
-    clean = item_name.strip().strip("<>").strip()
-    return {"item_name": clean, "date": maple_today()}, clean
+def item_key(name: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
+def parse_auction(text: str, world: str = "") -> tuple[str, str]:
+    parts = text.strip().split(maxsplit=1)
+    if not world and parts and parts[0] in WORLDS:
+        world, text = parts[0], parts[1] if len(parts) > 1 else ""
+    name = " ".join(text.strip().strip("<>").split())
+    if not name or len(name) > 80 or (world and world not in WORLDS):
+        raise ValueError("월드와 아이템을 확인해 주세요. 예) !경매 루나 몽환의 벨트")
+    return name, world
+
+
+def guild_prices(gid: int, name: str, world: str, price=None):
+    """Keep one latest quote per Discord guild, Maple world and item."""
+    key = item_key(name)
+    with closing(sqlite3.connect(PRICE_DB, timeout=3)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS prices (
+            guild INTEGER, item TEXT, world TEXT, price INTEGER, updated INTEGER,
+            PRIMARY KEY(guild,item,world))""")
+        if price is not None:
+            if price == 0:
+                db.execute("DELETE FROM prices WHERE guild=? AND item=? AND world=?", (gid,key,world))
+            else:
+                db.execute("INSERT OR REPLACE INTO prices VALUES (?,?,?,?,?)",
+                           (gid,key,world,price,int(time.time())))
+        return db.execute(
+            "SELECT world,price,updated FROM prices WHERE guild=? AND item=? AND (?='' OR world=?) ORDER BY price",
+            (gid,key,world,world),
+        ).fetchall()
+
+
+async def external_prices(name: str, world: str):
+    """Read the configured provider's JSON, never forward Nexon credentials."""
+    endpoint = urlsplit(PRICE_API)
+    if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username:
+        raise ValueError("Invalid price endpoint")
+    params = {"item_name": name}
+    if world:
+        params["world_name"] = world
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
+        async with session.get(PRICE_API, params=params, allow_redirects=False) as response:
+            if response.status != 200:
+                raise ValueError("Price service unavailable")
+            data = await response.json()
+    rows = {}
+    for entry in data["items"]:
+        server, price, stamp = entry["world_name"], entry["unit_price"], entry["updated_at"]
+        if server not in WORLDS or (world and server != world) or item_key(entry["item_name"]) != item_key(name):
+            continue
+        if type(price) is not int or not 0 < price <= 10**15:
+            continue
+        if type(stamp) is not int or not 0 < stamp <= time.time() + 60:
+            continue
+        if server not in rows or price < rows[server][0]:
+            rows[server] = (price, stamp)
+    return sorted(((w, *values) for w, values in rows.items()), key=lambda r: r[1])
+
+
+async def auction_card(gid: int, name: str, world: str):
+    """Separate administrator quotes from configured API results."""
+    embed = discord.Embed(title=f"{world or '전체 월드'} · {discord.utils.escape_markdown(name)}", color=0x56C596)
+    local = await asyncio.to_thread(guild_prices, gid, name, world)
+    def add_prices(label, rows):
+        lines = [f"**{w}**  {price:,} 메소  ·  <t:{stamp}:R>" for w, price, stamp in rows]
+        embed.add_field(name=label, value="\n".join(lines) or "등록된 시세가 없습니다.", inline=False)
+    if PRICE_API:
+        try:
+            add_prices("외부 API · 조회 결과 최저 단가", await external_prices(name, world))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+            embed.add_field(name="외부 API", value="가격 정보를 불러오지 못했어요.", inline=False)
+    if local or not PRICE_API:
+        add_prices("이 서버 관리자가 기록한 참고 단가", local)
+    embed.set_footer(text="실시간 매물은 메이플 옥션에서 직접 확인하세요.")
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="메이플 옥션 열기", url="https://auction.maplestory.nexon.com/"))
+    return dict(embed=embed, view=view)
 
 
 async def fc_get(endpoint: str, params: dict) -> dict:
@@ -664,7 +740,7 @@ async def help_cmd(ctx):
         "- 기본: !ms / !msbasic(메이플기본), !msstat(능력치), !mspop(인기도)\n"
         "- 장비/스킬: !msequip(장비), !msskill(스킬), !mslink(링크스킬), !mspet(펫), !msandroid(안드로이드), !msbeauty(헤어성형)\n"
         "- 매트릭스: !msvmatrix(브이매트릭스), !mshexa(헥사), !mshexastat(헥사스탯)\n"
-        "- 기타: !msdojo(무릉), !msotherstat(기타스탯), !msauc(경매) <아이템명>\n"
+        "- 기타: !msdojo(무릉), !msotherstat(기타스탯), !경매 [월드] 아이템명 (서버 참고 시세, 넥슨 키 불필요)\n"
         "\n▶ FC온라인 (FIFA_API_KEY 필요, 슬래시도 동일 이름)\n"
         "- !fc / !fcbasic(피파기본) <닉네임>\n"
         "- !fcmax(피파등급), !fcmatch(피파경기) [matchtype 기본 50], !fctrade(피파거래)\n"
@@ -806,25 +882,17 @@ async def ms_skill(ctx, *, character_name: str):
         await ctx.send(f"조회 실패.")
 
 
-@bot.command(name="msauc", aliases=["경매"])
+@bot.command(name="msauc", aliases=["경매", "시세"])
+@commands.guild_only()
 async def ms_auction(ctx, *, item_name: str):
-    bot.loop.create_task(maybe_delete_command(ctx.message))
-    cd_err = check_cooldown(ctx.author.id)
-    if cd_err:
-        return await ctx.send(cd_err)
+    """Search one Maple world or compare all tracked worlds."""
+    if err := check_cooldown(ctx.author.id):
+        return await ctx.send(err, delete_after=5)
     try:
-        params, clean = auction_params(item_name)
-        data = await nexon_get("/maplestory/v1/auction", params)
-        rows = sorted(data.get("items") or [], key=lambda x: x.get("unit_price", 0))[:5]
-        lines = [f"{r.get('item_name')} | {r.get('unit_price')}메소 x{r.get('count',1)}" for r in rows]
-        embed = discord.Embed(title=f"경매장 시세: {clean}", description="\n".join(lines) or "데이터 없음", color=0xFEE75C)
-        await ctx.send(embed=embed)
-    except Exception as exc:
-        msg = str(exc)
-        if "OPENAPI00004" in msg or "valid parameter" in msg:
-            await ctx.send("조회 실패: 아이템명을 정확히 입력해 주세요. 예) !경매 몽환의 벨트")
-        else:
-            await ctx.send(f"조회 실패.")
+        name, world = parse_auction(item_name)
+        await ctx.send(**await auction_card(ctx.guild.id, name, world))
+    except ValueError as exc:
+        await ctx.send(str(exc), delete_after=8)
 
 
 @bot.command(name="msbeauty", aliases=["헤어성형"])
@@ -1364,7 +1432,8 @@ async def extract_stream(url: str, *, title: str | None = None):
     loop = asyncio.get_event_loop()
     try:
         info = await asyncio.wait_for(
-            loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False)), 25
+            loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False)),
+            75 if verify_youtube else 25,
         )
     except Exception as exc:
         login = "sign in to confirm" in str(exc).lower()
@@ -1414,6 +1483,7 @@ async def extract_stream(url: str, *, title: str | None = None):
         return {
             "title": info.get("title", "제목 없음"),
             "url": stream_url,
+            "user_agent": (info.get("http_headers") or {}).get("User-Agent"),
             "fallback_query": url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title or info.get("title"),
             "web_url": info.get("webpage_url"),
             "duration": info.get("duration"),
@@ -1468,27 +1538,34 @@ def build_panel_embed(guild: discord.Guild) -> discord.Embed:
     else:
         status = "대기 중"
 
-    desc = "재생 중인 곡이 없습니다."
+    queue = get_queue(guild.id)
+    embed = discord.Embed(
+        title=f"♫  {status}",
+        color=0xE5A336 if status == "일시정지" else 0x5865F2,
+    )
     if track:
-        title = track.get("title", "제목 없음")
-        url = track.get("web_url") or track.get("url")
-        requester = track.get("requester", "알 수 없음")
-        duration = format_duration(track.get("duration"))
-        if url:
-            desc = f"[{title}]({url})\n요청자: {requester}\n길이: {duration}"
+        title = discord.utils.escape_markdown(track.get("title") or "제목 없음")
+        url = track.get("web_url")
+        link = f"[{title}]({url})" if url else title
+        requester = discord.utils.escape_markdown(track.get("requester") or "알 수 없음")
+        embed.description = f"**{link}**\n{format_duration(track.get('duration'))}  ·  요청자 {requester}"
+        if track.get("thumbnail"):
+            embed.set_thumbnail(url=track["thumbnail"])
+    else:
+        embed.description = "재생 중인 곡이 없습니다."
+    if queue or (track and rep == "one"):
+        if rep == "one" and track:
+            upcoming = "현재 곡 다시 재생"
+        elif shuf and qlen > 1:
+            upcoming = "무작위로 선택"
         else:
-            desc = f"{title}\n요청자: {requester}\n길이: {duration}"
-        thumb = track.get("thumbnail")
-
-    embed = discord.Embed(title="음악 패널", description=desc, color=0x5865F2)
-    embed.add_field(name="상태", value=status, inline=True)
-    embed.add_field(name="대기열", value=f"{qlen} 곡", inline=True)
+            upcoming = discord.utils.escape_markdown(queue[0].get("title") or "제목 없음")[:200]
+        embed.add_field(name=f"다음 곡  ·  대기 {qlen}곡", value=upcoming, inline=False)
+    mode = {"off": "반복 끔", "one": "한 곡 반복", "all": "전체 반복"}.get(rep, "반복 끔")
+    details = [mode, "셔플 켬" if shuf else "셔플 끔"]
     if voice and voice.channel:
-        embed.add_field(name="음성 채널", value=voice.channel.name, inline=True)
-    embed.add_field(name="반복", value={"off": "끄기", "one": "한 곡 반복", "all": "대기열 반복"}.get(rep, "끄기"), inline=True)
-    embed.add_field(name="셔플", value="On" if shuf else "Off", inline=True)
-    if track and track.get("thumbnail"):
-        embed.set_thumbnail(url=track["thumbnail"])
+        details.insert(0, voice.channel.name)
+    embed.set_footer(text="  ·  ".join(details))
     return embed
 
 
@@ -1628,6 +1705,7 @@ class SearchView(discord.ui.View):
                 "title": base.get("title"),
                 "url": base.get("url"),
                 "web_url": base.get("web_url"),
+                "user_agent": base.get("user_agent"),
                 "duration": base.get("duration"),
                 "thumbnail": base.get("thumbnail"),
                 "channel": interaction.channel,
@@ -1642,58 +1720,69 @@ class SearchView(discord.ui.View):
                 await interaction.followup.send(f"대기열에 추가: {track['title']}", ephemeral=True)
             else:
                 await start_playback(interaction.guild, voice)
-                await interaction.followup.send(f"재생 시작: {track['title']}", ephemeral=True)
+                await interaction.delete_original_response()
             await update_panel(interaction.guild, channel=interaction.channel)
             save_state()
         return callback
 
 
-async def update_panel(guild: discord.Guild, channel: discord.abc.Messageable | None = None):
-    """패널 메시지를 해당 길드에 대해 갱신."""
-    queue = get_queue(guild.id)
-    track = current_track.get(guild.id)
-    voice = guild.voice_client
-    msg = panels.get(guild.id)
-
-    # 대기열/재생 없음 상태면 패널 메시지를 제거
-    if not queue and not track and (voice is None or not voice.is_playing()):
-        if msg:
+async def update_panel(guild: discord.Guild, channel=None, *, move=False):
+    """Keep one message per guild. Only /panel explicitly moves it."""
+    gid = guild.id
+    async with panel_locks.setdefault(gid, asyncio.Lock()):
+        msg = panels.get(gid)
+        track = current_track.get(gid)
+        active = bool(track or get_queue(gid))
+        if msg and (move or not active):
             try:
                 await msg.delete()
-            except Exception:
+            except discord.NotFound:
                 pass
-            panels.pop(guild.id, None)
-        return
+            except discord.HTTPException as exc:
+                logger.warning("Panel delete failed: %s", exc.status)
+                return msg
+            panels.pop(gid, None)
+            panel_state.pop(gid, None)
+            msg = None
+        if not active:
+            return None
 
-    embed = build_panel_embed(guild)
-    view = PlayerView()
-
-    # 새 패널 채널이 지정되지 않았고, 기존 패널도 없으면 현재 트랙의 채널을 사용
-    if channel is None and msg is None:
-        if track:
-            channel = track.get("channel")
-
-    # 채널이 주어졌다면 기존 패널을 지우고 새 메시지를 만들어 하단에 유지
-    if channel:
-        old = panels.pop(guild.id, None)
-        if old:
+        embed = build_panel_embed(guild)
+        state = embed.to_dict()
+        if msg:
+            if panel_state.get(gid) == state:
+                return msg
             try:
-                await old.delete()
-            except Exception:
-                pass
-        try:
-            new_msg = await channel.send(embed=embed, view=view)
-            panels[guild.id] = new_msg
-            return
-        except Exception:
-            pass
+                edited = await msg.edit(embed=embed)
+            except discord.NotFound:
+                channel = channel or msg.channel
+                panels.pop(gid, None)
+                panel_state.pop(gid, None)
+            except discord.HTTPException as exc:
+                logger.warning("Panel edit failed: %s", exc.status)
+                return msg
+            else:
+                panels[gid] = edited
+                panel_state[gid] = state
+                return edited
+        channel = channel or (track or {}).get("channel")
+        if channel:
+            try:
+                panels[gid] = await channel.send(embed=embed, view=PlayerView())
+                panel_state[gid] = state
+                return panels[gid]
+            except discord.HTTPException as exc:
+                logger.warning("Panel send failed: %s", exc.status)
+        return None
 
-    # 채널이 없고 기존 패널만 있을 때는 편집으로만 갱신
-    if msg and not channel:
-        try:
-            await msg.edit(embed=embed, view=view)
-        except Exception:
-            panels.pop(guild.id, None)
+
+@bot.event
+async def on_raw_message_delete(payload):
+    """Forget a manually deleted panel so a later update can recreate it."""
+    msg = panels.get(payload.guild_id)
+    if msg and msg.id == payload.message_id:
+        panels.pop(payload.guild_id, None)
+        panel_state.pop(payload.guild_id, None)
 
 
 class TestTone(discord.AudioSource):
@@ -1759,7 +1848,7 @@ class BufferedOpus(discord.FFmpegOpusAudio):
         return packet
 
 
-async def play_audio(voice, stream_url=None, after=None):
+async def play_audio(voice, stream_url=None, after=None, *, user_agent=None):
     """Check speaking permissions and FFmpeg output before reporting playback."""
     member = voice.guild.me
     state = member.voice
@@ -1792,11 +1881,14 @@ async def play_audio(voice, stream_url=None, after=None):
     source = None
     try:
         decoder = BufferedPCM if pcm else BufferedOpus
+        headers = ""
+        if user_agent and re.fullmatch(r"[ -~]{1,512}", user_agent):
+            headers = "-user_agent " + shlex.quote(user_agent) + " "
         source = decoder(
             "sine=frequency=523:duration=2" if tone else stream_url,
             executable=executable,
             before_options="-nostdin -f lavfi" if tone else (
-                "-nostdin -rw_timeout 10000000 -protocol_whitelist https,tls,tcp,crypto "
+                headers + "-nostdin -rw_timeout 10000000 -protocol_whitelist https,tls,tcp,crypto "
                 "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
             ),
             options="-vn -loglevel quiet" + ("" if tone else f" -filter:a volume={VOLUME_DB}dB"),
@@ -1842,7 +1934,7 @@ async def soundtest(ctx: commands.Context):
 async def play_track(voice, track, after):
     """Retry once on SoundCloud if a YouTube URL fails at decoder startup."""
     try:
-        await play_audio(voice, track["url"], after)
+        await play_audio(voice, track["url"], after, user_agent=track.get("user_agent"))
     except StreamOpenError:
         if not re.match(r"https://[a-zA-Z0-9.-]+\.googlevideo\.com/", track["url"]):
             raise
@@ -1850,6 +1942,7 @@ async def play_track(voice, track, after):
         alternate = await resolve_soundcloud(track.get("fallback_query") or track["title"])
         await play_audio(voice, alternate["url"], after)
         track.update(alternate)
+        track.pop("user_agent", None)
 
 
 async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
@@ -1857,12 +1950,13 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
     if not queue:
         return
 
-    track = queue.popleft()
     # 셔플 모드일 때 무작위로 꺼내기
     if shuffle_mode.get(guild.id) and len(queue) > 1:
         idx = random.randrange(len(queue))
         track = queue[idx]
         del queue[idx]
+    else:
+        track = queue.popleft()
 
     channel = track.get("channel")
     channel_id = track.get("channel_id")
@@ -1874,16 +1968,7 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
         bot.loop.call_soon_threadsafe(asyncio.create_task, handle_after(guild, error))
 
     await play_track(voice, track, after_playback)
-    title = track["title"]
     current_track[guild.id] = track
-    # 이전 재생 알림 삭제 후 새 알림(가능하면 기존 메시지를 재활용)
-    await delete_track_message(guild.id)
-    if not QUIET_NOTICE and channel:
-        try:
-            msg = await channel.send(f"재생 시작: {title}")
-            track_messages[guild.id] = msg
-        except Exception:
-            pass
     # repeat_all이면 재생된 곡을 큐 끝으로 보냄
     if repeat_mode.get(guild.id) == "all":
         get_queue(guild.id).append(track)
@@ -1986,7 +2071,8 @@ async def play(ctx, *, url: str):
         queue.append(info)
 
         if voice.is_playing() or voice.is_paused():
-            await ctx.send(f"대기열에 추가: {info['title']}")
+            if not QUIET_NOTICE:
+                await ctx.send(f"대기열에 추가: {info['title']}", delete_after=6)
         else:
             await start_playback(ctx.guild, voice)
         await update_panel(ctx.guild, channel=ctx.channel)
@@ -2011,7 +2097,7 @@ async def stop(ctx):
     voice.stop()
     await update_panel(ctx.guild)
     save_state()
-    await ctx.send("재생을 중지했어요.")
+    await ctx.send("재생을 중지했어요.", delete_after=5)
 
 
 @bot.command()
@@ -2029,7 +2115,7 @@ async def pause(ctx):
         return await ctx.send("이미 일시정지 상태입니다.")
     voice.pause()
     await update_panel(ctx.guild)
-    await ctx.send("일시정지했어요.")
+    await ctx.send("일시정지했어요.", delete_after=5)
 
 
 @bot.command()
@@ -2045,7 +2131,7 @@ async def resume(ctx):
         return await ctx.send("일시정지 상태가 아니에요.")
     voice.resume()
     await update_panel(ctx.guild)
-    await ctx.send("다시 재생을 시작했어요.")
+    await ctx.send("다시 재생을 시작했어요.", delete_after=5)
 
 
 @bot.command()
@@ -2061,7 +2147,7 @@ async def skip(ctx):
         return await ctx.send("스킵할 재생이 없어요.")
     voice.stop()
     await update_panel(ctx.guild)
-    await ctx.send("다음 곡으로 넘어갔어요(대기열이 없으면 정지).")
+    await ctx.send("다음 곡으로 넘어갔어요(대기열이 없으면 정지).", delete_after=5)
 
 
 @bot.command(name="queue")
@@ -2093,7 +2179,7 @@ async def queue_clear(ctx):
     queue.clear()
     await update_panel(ctx.guild)
     save_state()
-    await ctx.send("대기열을 비웠습니다.")
+    await ctx.send("대기열을 비웠습니다.", delete_after=5)
 
 
 @bot.command(name="panel")
@@ -2105,8 +2191,8 @@ async def panel_cmd(ctx):
     voice, err = enforce_voice_ctx(ctx, require_bot=False)
     if err:
         return await ctx.send(err)
-    await update_panel(ctx.guild, channel=ctx.channel)
-    await ctx.send("패널을 생성/업데이트했습니다.", delete_after=5)
+    if not await update_panel(ctx.guild, channel=ctx.channel, move=True):
+        await ctx.send("표시할 음악 패널이 없어요.", delete_after=5)
 
 
 @bot.command(name="move")
@@ -2214,6 +2300,7 @@ async def choose_cmd(ctx, index: int):
         "title": track.get("title"),
         "url": track.get("url"),
         "web_url": track.get("web_url"),
+        "user_agent": track.get("user_agent"),
         "duration": track.get("duration"),
         "thumbnail": track.get("thumbnail"),
         "channel": ctx.channel,
@@ -2224,7 +2311,8 @@ async def choose_cmd(ctx, index: int):
     queue.append(track)
 
     if voice.is_playing() or voice.is_paused():
-        await ctx.send(f"대기열에 추가: {track['title']}")
+        if not QUIET_NOTICE:
+            await ctx.send(f"대기열에 추가: {track['title']}", delete_after=6)
     else:
         await start_playback(ctx.guild, voice)
     await update_panel(ctx.guild, channel=ctx.channel)
@@ -2255,11 +2343,11 @@ async def slash_leave(interaction: discord.Interaction):
     await interaction.response.send_message("음성 채널 연결을 끊었습니다.", ephemeral=True)
 
 
-@tree.command(name="play", description="유튜브 링크의 오디오를 재생합니다.")
-@app_commands.describe(url="유튜브 주소")
+@tree.command(name="play", description="노래를 재생하거나 대기열에 추가합니다.")
+@app_commands.describe(url="곡명, 유튜브 주소 또는 sc: 가수 곡명")
 async def slash_play(interaction: discord.Interaction, url: str):
     if not interaction.response.is_done():
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
 
     try:
         cd_err = check_cooldown(interaction.user.id)
@@ -2294,7 +2382,7 @@ async def slash_play(interaction: discord.Interaction, url: str):
             await interaction.followup.send(f"대기열에 추가: {info['title']}", ephemeral=True)
         else:
             await start_playback(interaction.guild, voice)
-            await interaction.followup.send(f"재생 시작: {info['title']}", ephemeral=True)
+            await interaction.delete_original_response()
         await update_panel(interaction.guild, channel=interaction.channel)
         clear_search(interaction.guild.id)
         save_state()
@@ -2408,8 +2496,11 @@ async def slash_panel(interaction: discord.Interaction):
     voice, err = enforce_voice_interaction(interaction, require_bot=False)
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
-    await update_panel(interaction.guild, channel=interaction.channel)
-    await interaction.response.send_message("패널을 생성/업데이트했습니다.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    if await update_panel(interaction.guild, channel=interaction.channel, move=True):
+        await interaction.delete_original_response()
+    else:
+        await interaction.followup.send("표시할 음악 패널이 없어요.", ephemeral=True)
 
 
 @tree.command(name="move", description="대기열 트랙 순서를 변경합니다.")
@@ -2518,6 +2609,7 @@ async def slash_choose(interaction: discord.Interaction, index: int):
         "title": track.get("title"),
         "url": track.get("url"),
         "web_url": track.get("web_url"),
+        "user_agent": track.get("user_agent"),
         "duration": track.get("duration"),
         "thumbnail": track.get("thumbnail"),
         "channel": interaction.channel,
@@ -2531,7 +2623,7 @@ async def slash_choose(interaction: discord.Interaction, index: int):
         await interaction.followup.send(f"대기열에 추가: {track['title']}", ephemeral=True)
     else:
         await start_playback(interaction.guild, voice)
-        await interaction.followup.send("재생 시작", ephemeral=True)
+        await interaction.delete_original_response()
     await update_panel(interaction.guild, channel=interaction.channel)
     save_state()
 
@@ -2776,23 +2868,39 @@ async def slash_msotherstat(interaction: discord.Interaction, character_name: st
         await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
-@tree.command(name="msauc", description="메이플 경매장 시세 조회")
-@app_commands.describe(item_name="아이템 이름")
-async def slash_msauc(interaction: discord.Interaction, item_name: str):
-    await interaction.response.defer(ephemeral=True)
+@tree.command(name="msauc", description="메이플 월드별 참고 시세 비교")
+@app_commands.guild_only()
+@app_commands.choices(world=WORLD_OPTIONS)
+@app_commands.describe(item_name="아이템 이름", world="생략하면 전체 월드 비교")
+async def slash_msauc(interaction: discord.Interaction, item_name: str, world: str = ""):
+    """Show quotes privately."""
+    if err := check_cooldown(interaction.user.id):
+        return await interaction.response.send_message(err, ephemeral=True)
     try:
-        params, clean = auction_params(item_name)
-        data = await nexon_get("/maplestory/v1/auction", params)
-        rows = sorted(data.get("items") or [], key=lambda x: x.get("unit_price", 0))[:5]
-        lines = [f"{r.get('item_name')} | {r.get('unit_price')}메소 x{r.get('count',1)}" for r in rows]
-        embed = discord.Embed(title=f"경매장 시세: {clean}", description="\n".join(lines) or "데이터 없음", color=0xFEE75C)
-        await interaction.followup.send(embed=embed, ephemeral=True)
-    except Exception as exc:
-        msg = str(exc)
-        if "OPENAPI00004" in msg or "valid parameter" in msg:
-            await interaction.followup.send("조회 실패: 아이템명을 정확히 입력해 주세요. 예) /msauc 몽환의 벨트", ephemeral=True)
-        else:
-            await interaction.followup.send(f"조회 실패.", ephemeral=True)
+        name, world = parse_auction(item_name, world)
+    except ValueError as exc:
+        return await interaction.response.send_message(str(exc), ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    await interaction.followup.send(**await auction_card(interaction.guild_id, name, world), ephemeral=True)
+
+
+@tree.command(name="시세등록", description="서버 관리자가 월드별 참고 단가를 등록하거나 삭제합니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(world=WORLD_OPTIONS)
+@app_commands.describe(item_name="아이템 이름", world="메이플 월드", price="1개당 메소 가격, 0은 삭제")
+async def register_price(interaction: discord.Interaction, world: str, item_name: str,
+                         price: app_commands.Range[int, 0, 1000000000000000]):
+    """Store a guild-specific reference price."""
+    try:
+        name, world = parse_auction(item_name, world)
+    except ValueError as exc:
+        return await interaction.response.send_message(str(exc), ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    await asyncio.to_thread(guild_prices, interaction.guild_id, name, world, price)
+    result = f"{price:,} 메소로 저장했어요." if price else "기록을 삭제했어요."
+    await interaction.followup.send(f"{world} · {name} · {result}", ephemeral=True)
 
 
 # ---------- FC Online Slash ----------

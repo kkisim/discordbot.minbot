@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 bot_state.json
+maple_prices.sqlite3*
 *.lnk
 __pycache__/
 .localdeps/
