@@ -65,8 +65,12 @@ class YouTubeLoginRequired(ValueError):
     """YouTube declined an unauthenticated playback request."""
 
 
-class AudioError(RuntimeError):
+class AudioError(ValueError):
     """A safe audio failure message for the requester."""
+
+
+class StreamOpenError(AudioError):
+    """FFmpeg could not read the first audio packet."""
 
 
 def playback_error(exc: Exception) -> str:
@@ -1285,7 +1289,20 @@ def soundcloud_track(query: str) -> dict:
     raise YouTubeLoginRequired()
 
 
+async def resolve_soundcloud(query: str):
+    """Resolve a public track without running YouTube's JavaScript runtime."""
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
+    except Exception as exc:
+        logger.warning("Audio: SoundCloud lookup failed (%s)", type(exc).__name__)
+        raise AudioError("SoundCloud에서 재생할 곡을 찾지 못했어요. 가수와 곡명을 확인해 주세요.") from exc
+    logger.info("Audio: SoundCloud stream resolved")
+    return result
+
+
 async def extract_stream(url: str, *, title: str | None = None):
+    if url.strip().lower().startswith("sc:"):
+        return await resolve_soundcloud(url.strip()[3:].strip())
     url = youtube_query(url)
     logger.info("Audio: resolving YouTube")
     loop = asyncio.get_event_loop()
@@ -1294,20 +1311,24 @@ async def extract_stream(url: str, *, title: str | None = None):
             loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False)), 25
         )
     except Exception as exc:
-        if "sign in to confirm" in str(exc).lower() or isinstance(exc, asyncio.TimeoutError):
-            logger.info("Audio: YouTube login or timeout, trying SoundCloud")
+        login = "sign in to confirm" in str(exc).lower()
+        blocked = any(msg in str(exc).lower() for msg in (
+            "http error 403", "requested format is not available", "no video formats found"
+        ))
+        if login or blocked or isinstance(exc, asyncio.TimeoutError):
+            logger.info("Audio: YouTube unavailable, trying SoundCloud")
             try:
                 query = url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title
                 if not query:
                     query = await video_title(url)
-                result = await asyncio.wait_for(asyncio.to_thread(soundcloud_track, query), 35)
-                logger.info("Audio: SoundCloud stream resolved")
-                return result
+                return await resolve_soundcloud(query)
             except Exception as fallback_error:
                 logger.warning("SoundCloud fallback failed (%s)", type(fallback_error).__name__)
                 if isinstance(exc, asyncio.TimeoutError):
                     raise AudioError("YouTube 응답이 늦고 SoundCloud 대체 재생도 실패했어요.") from fallback_error
-                raise YouTubeLoginRequired() from fallback_error
+                if login:
+                    raise YouTubeLoginRequired() from fallback_error
+                raise AudioError("YouTube 음원 접근과 SoundCloud 대체 검색이 모두 실패했어요.") from fallback_error
         raise ValueError(f"영상 정보를 불러오지 못했습니다.") from exc
 
     try:
@@ -1322,6 +1343,7 @@ async def extract_stream(url: str, *, title: str | None = None):
         return {
             "title": info.get("title", "제목 없음"),
             "url": stream_url,
+            "fallback_query": url.removeprefix("ytsearch1:") if url.startswith("ytsearch1:") else title or info.get("title"),
             "web_url": info.get("webpage_url"),
             "duration": info.get("duration"),
             "thumbnail": info.get("thumbnail"),
@@ -1644,9 +1666,12 @@ async def play_audio(voice, stream_url=None, after=None):
             ),
             options="-vn -loglevel quiet" + ("" if tone else f" -filter:a volume={VOLUME_DB}dB"),
         )
-        source.first = await asyncio.wait_for(asyncio.to_thread(source.read), 18)
-        if not source.first:
-            raise AudioError("FFmpeg에서 오디오가 나오지 않아요. /soundtest로 음성 출력을 확인해 주세요.")
+        try:
+            source.first = await asyncio.wait_for(asyncio.to_thread(source.read), 18)
+            if not source.first:
+                raise EOFError
+        except Exception as exc:
+            raise StreamOpenError("음원을 열 수 없어요. /soundtest로 음성 출력을 확인해 주세요.") from exc
         voice.play(source, after=after)
         logger.info("Audio: first Opus packet ready, Discord playback started")
     except BaseException as exc:
@@ -1677,6 +1702,19 @@ async def soundtest(interaction: discord.Interaction):
         await interaction.followup.send(playback_error(exc), ephemeral=True)
 
 
+async def play_track(voice, track, after):
+    """Retry once on SoundCloud if a YouTube URL fails at decoder startup."""
+    try:
+        await play_audio(voice, track["url"], after)
+    except StreamOpenError:
+        if not re.match(r"https://[a-zA-Z0-9.-]+\.googlevideo\.com/", track["url"]):
+            raise
+        logger.info("Audio: YouTube stream failed to open, trying SoundCloud")
+        alternate = await resolve_soundcloud(track.get("fallback_query") or track["title"])
+        await play_audio(voice, alternate["url"], after)
+        track.update(alternate)
+
+
 async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
     queue = get_queue(guild.id)
     if not queue:
@@ -1689,8 +1727,6 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
         track = queue[idx]
         del queue[idx]
 
-    title = track["title"]
-    stream_url = track["url"]
     channel = track.get("channel")
     channel_id = track.get("channel_id")
     if channel is None and channel_id:
@@ -1700,7 +1736,8 @@ async def start_playback(guild: discord.Guild, voice: discord.VoiceClient):
     def after_playback(error):
         bot.loop.call_soon_threadsafe(asyncio.create_task, handle_after(guild, error))
 
-    await play_audio(voice, stream_url, after_playback)
+    await play_track(voice, track, after_playback)
+    title = track["title"]
     current_track[guild.id] = track
     # 이전 재생 알림 삭제 후 새 알림(가능하면 기존 메시지를 재활용)
     await delete_track_message(guild.id)

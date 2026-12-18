@@ -5,6 +5,44 @@ import bot
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_youtube_stream_switches_once(self):
+        voice = MagicMock()
+        voice.guild.me.voice = None
+        track = {"title": "video", "url": "https://rr1.googlevideo.com/playback",
+                 "fallback_query": "artist song", "requester_id": 7}
+        alternate = {"title": "[SoundCloud] song", "url": "https://cf.sndcdn.com/audio"}
+        failed, working = MagicMock(), MagicMock()
+        failed.read.return_value = b""
+        working.read.return_value = b"audio"
+        with patch.object(bot, "BufferedOpus", side_effect=[failed, working]), patch.object(
+            bot, "resolve_soundcloud", return_value=alternate
+        ) as lookup:
+            await bot.play_track(voice, track, None)
+        failed.cleanup.assert_called_once()
+        lookup.assert_awaited_once_with("artist song")
+        voice.play.assert_called_once_with(working, after=None)
+        self.assertEqual(track["title"], alternate["title"])
+        self.assertEqual(track["requester_id"], 7)
+
+    async def test_no_retry_for_soundcloud_or_permission_error(self):
+        for url, error in [
+            ("https://cf.sndcdn.com/audio", bot.StreamOpenError("empty")),
+            ("https://rr1.googlevideo.com/audio", bot.AudioError("muted")),
+        ]:
+            with patch.object(bot, "play_audio", side_effect=error), patch.object(
+                bot, "resolve_soundcloud"
+            ) as lookup, self.assertRaises(bot.AudioError):
+                await bot.play_track(None, {"url": url}, None)
+            lookup.assert_not_called()
+
+    async def test_direct_soundcloud(self):
+        with patch.object(bot, "resolve_soundcloud") as lookup, patch.object(
+            bot.ytdl, "extract_info"
+        ) as youtube:
+            await bot.extract_stream("sc: 아이유 좋은 날")
+            lookup.assert_awaited_once_with("아이유 좋은 날")
+            youtube.assert_not_called()
+
     async def test_first_packet_is_audio(self):
         voice = MagicMock()
         voice.guild.me.voice = None
