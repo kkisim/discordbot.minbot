@@ -1,10 +1,27 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_soundtest_commands(self):
+        command = bot.bot.get_command("soundtest")
+        self.assertIs(bot.bot.get_command("소리테스트"), command)
+        self.assertIs(bot.tree.get_command("soundtest"), command.app_command)
+        for interaction in (None, MagicMock()):
+            ctx = MagicMock(interaction=interaction, send=AsyncMock(), defer=AsyncMock())
+            ctx.author.voice.channel = ctx.voice_client.channel
+            ctx.voice_client.is_playing.return_value = False
+            ctx.voice_client.is_paused.return_value = False
+            with patch.object(bot, "check_cooldown", return_value=None), patch.object(
+                bot, "ALLOWED_ROLE", None
+            ), patch.object(bot, "play_audio") as play:
+                await command.callback(ctx)
+                play.assert_awaited_once_with(ctx.voice_client)
+                self.assertEqual(ctx.defer.await_count, int(interaction is not None))
+                ctx.send.assert_awaited_once()
+
     async def test_empty_youtube_stream_switches_once(self):
         voice = MagicMock()
         voice.guild.me.voice = None

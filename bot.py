@@ -69,6 +69,7 @@ bot = commands.Bot(command_prefix="!", intents=intents, application_id=APPLICATI
                    allowed_mentions=discord.AllowedMentions.none())
 tree = bot.tree
 synced = False  # 앱 커맨드 동기화 여부
+panel_task = None
 
 # 환경 설정
 MAX_QUEUE = int(os.getenv("MAX_QUEUE", "30"))  # 전체 대기열 제한
@@ -618,23 +619,27 @@ load_state()
 
 @bot.event
 async def on_ready():
-    global synced
+    """Register global commands and start a single panel watcher."""
+    global synced, panel_task
     if not synced:
-        for g in bot.guilds:
-            await tree.sync(guild=g)
         try:
-            await tree.sync()
-        except Exception:
-            pass
-        synced = True
-        bot.loop.create_task(panel_watcher())
+            registered = await tree.sync()
+            synced = any(command.name == "soundtest" for command in registered)
+            logger.info("Slash sync: %d commands, soundtest=%s", len(registered), synced)
+        except Exception as exc:
+            logger.error("Slash sync failed: %s status=%s code=%s",
+                         type(exc).__name__, getattr(exc, "status", None),
+                         getattr(exc, "code", None))
+    if panel_task is None or panel_task.done():
+        panel_task = asyncio.create_task(panel_watcher())
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
 
 
 @bot.before_invoke
 async def delete_prefix_command_message(ctx):
     """모든 프리픽스 명령 호출 메시지를 설정에 따라 삭제."""
-    bot.loop.create_task(maybe_delete_command(ctx.message))
+    if ctx.interaction is None:
+        bot.loop.create_task(maybe_delete_command(ctx.message))
 
 
 @bot.command()
@@ -1721,23 +1726,25 @@ async def play_audio(voice, stream_url=None, after=None):
         raise AudioError("오디오 시작 실패. 음성 연결과 FFmpeg 설치를 확인해 주세요.") from exc
 
 
-@tree.command(name="soundtest", description="외부 음원 없이 2초 동안 테스트 소리를 재생합니다.")
-@app_commands.guild_only()
-async def soundtest(interaction: discord.Interaction):
+@bot.hybrid_command(name="soundtest", aliases=["소리테스트"],
+                    description="외부 음원 없이 2초 동안 테스트 소리를 재생합니다.")
+@commands.guild_only()
+async def soundtest(ctx: commands.Context):
     """Test the voice path without contacting a music provider."""
-    voice, err = enforce_voice_interaction(interaction, require_bot=False)
-    err = err or check_role_interaction(interaction) or check_cooldown(interaction.user.id)
+    voice, err = enforce_voice_ctx(ctx, require_bot=False)
+    err = err or check_role_ctx(ctx) or check_cooldown(ctx.author.id)
     if err:
-        return await interaction.response.send_message(err, ephemeral=True)
+        return await ctx.send(err, ephemeral=True)
     if voice and (voice.is_playing() or voice.is_paused()):
-        return await interaction.response.send_message("먼저 /stop으로 재생을 멈춰 주세요.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
+        return await ctx.send("먼저 /stop으로 재생을 멈춰 주세요.", ephemeral=True)
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
     try:
-        voice = voice or await interaction.user.voice.channel.connect()
+        voice = voice or await ctx.author.voice.channel.connect()
         await play_audio(voice)
-        await interaction.followup.send("2초 테스트음을 시작했어요. 안 들리면 봇의 사용자 볼륨과 음소거를 확인해 주세요.", ephemeral=True)
+        await ctx.send("2초 테스트음을 시작했어요. 안 들리면 봇의 사용자 볼륨과 음소거를 확인해 주세요.", ephemeral=True)
     except Exception as exc:
-        await interaction.followup.send(playback_error(exc), ephemeral=True)
+        await ctx.send(playback_error(exc), ephemeral=True)
 
 
 async def play_track(voice, track, after):
