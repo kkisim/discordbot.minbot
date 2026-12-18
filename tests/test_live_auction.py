@@ -1,14 +1,10 @@
-import asyncio
-import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
 
 import bot
-from src.utils.auction import AuctionBridge, listing_embed, owner_allowed
+from src.utils.auction import AuctionBridge, AuctionError, listing_embed, owner_allowed
 
 
 class AuctionTests(unittest.IsolatedAsyncioTestCase):
@@ -33,26 +29,29 @@ class AuctionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("22성", card.fields[0].value)
         self.assertIn("STR", card.fields[0].value)
 
-    async def test_browser_pairing(self):
+    async def test_browser_only_runs_on_auction_origin(self):
         bridge = AuctionBridge()
-        bridge.key = b"test"
-        app = web.Application()
-        app.router.add_get("/auction", bridge.connect)
-        async with TestClient(TestServer(app)) as client:
-            self.assertEqual((await client.get("/auction")).status, 403)
-            origin = "chrome-extension://" + "a"*32
-            async with client.ws_connect("/auction", origin=origin) as ws:
-                nonce = "a"*32
-                await ws.send_str(nonce)
-                packet = await ws.receive_json()
-                self.assertEqual(packet["proof"], bridge.proof("bot:"+nonce+packet["salt"]))
-                await ws.send_str(bridge.proof("ext:"+nonce+packet["salt"]))
-                for _ in range(20):
-                    if bridge.socket is not None:
-                        break
-                    await asyncio.sleep(.01)
-                task = asyncio.create_task(bridge.search("루나", "벨트"))
-                request = await ws.receive_json(timeout=2)
-                self.assertEqual(sorted(request), ["id", "name", "world"])
-                await ws.send_str(json.dumps({"id":request["id"], "items":[]}))
-                self.assertEqual(await task, [])
+        page = bridge.page = MagicMock()
+        page.is_closed.return_value = False
+        page.evaluate = AsyncMock(return_value={"items": []})
+        for url in ["https://nxlogin.nexon.com/", "https://auction.maplestory.nexon.com.example.org/",
+                    "http://auction.maplestory.nexon.com/"]:
+            page.url = url
+            with self.assertRaises(AuctionError):
+                await bridge.search("루나", "벨트")
+        page.evaluate.assert_not_called()
+        page.url = "https://auction.maplestory.nexon.com/"
+        self.assertEqual(await bridge.search("루나", "벨트"), [])
+        with self.assertRaises(AuctionError):
+            await bridge.search("루나", "벨트")
+        page.evaluate.assert_awaited_once()
+
+    async def test_nonowner_cannot_open_window(self):
+        app = SimpleNamespace(team=None, owner=SimpleNamespace(id=7))
+        interaction = MagicMock()
+        interaction.user.id = 2
+        interaction.response.send_message = AsyncMock()
+        with patch.object(bot, "bot", application=app), patch.object(bot.auction_bridge, "open") as op:
+            await bot.open_auction.callback(interaction)
+            op.assert_not_called()
+            self.assertTrue(interaction.response.send_message.call_args.kwargs["ephemeral"])

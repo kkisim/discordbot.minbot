@@ -717,6 +717,13 @@ async def on_ready():
     if panel_task is None or panel_task.done():
         panel_task = asyncio.create_task(panel_watcher())
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    if os.getenv("MINBOT_OPEN_AUCTION") == "1" and not auction_bridge.active():
+        try:
+            await auction_bridge.open()
+            logger.info("Auction: browser open")
+        except AuctionError:
+            logger.warning("Auction: browser unavailable")
+
 
 
 @bot.before_invoke
@@ -2870,6 +2877,23 @@ async def slash_msotherstat(interaction: discord.Interaction, character_name: st
         await interaction.followup.send(f"조회 실패.", ephemeral=True)
 
 
+@tree.command(name="옥션연결", description="봇 소유자 전용 · 민봇 PC에서 메이플 웹 옥션 로그인 창을 엽니다.")
+@app_commands.guild_only()
+async def open_auction(interaction: discord.Interaction):
+    """Bring the private auction browser to the foreground."""
+    if not owner_allowed(bot.application, interaction.user.id):
+        return await interaction.response.send_message("봇 소유자 전용 명령입니다.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        await auction_bridge.open()
+    except AuctionError as exc:
+        return await interaction.followup.send(str(exc), ephemeral=True)
+    await interaction.followup.send(
+        "민봇 PC에 열린 크롬에서 로그인하고 캐릭터를 선택해 주세요. 창을 열어 둔 채 /실매물을 사용하세요.",
+        ephemeral=True,
+    )
+
+
 @tree.command(name="실매물", description="봇 소유자 전용 · 웹 옥션에서 월드별 판매 매물과 장비 옵션을 검색합니다.")
 @app_commands.guild_only()
 @app_commands.choices(world=WORLD_OPTIONS)
@@ -3169,10 +3193,6 @@ if __name__ == "__main__":
             await bot.login(token.strip())
             if bot.user.id != APPLICATION_ID:
                 raise SystemExit("Discord application ID mismatch")
-            try:
-                await auction_bridge.start(Path(__file__).parent / "auction-extension" / "pair.js")
-            except (OSError, ValueError) as exc:
-                logger.error("Auction bridge unavailable (%s)", type(exc).__name__)
             try:
                 await bot.connect()
             finally:

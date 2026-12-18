@@ -1,16 +1,17 @@
-"""Owner-only live listings through the paired, local Chrome profile."""
+"""Private live listings using a dedicated local Chrome window."""
 import asyncio
-import hashlib
-import hmac
-import json
-import re
+import os
 import secrets
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import discord
-from aiohttp import web, WSMsgType
+
+
+AUCTION = "https://auction.maplestory.nexon.com"
+SEARCH_FILE = Path(__file__).with_name("auction_search.js")
 
 
 class AuctionError(Exception):
@@ -18,92 +19,79 @@ class AuctionError(Exception):
 
 
 class AuctionBridge:
-    """Allow one authenticated browser and one outstanding search."""
+    """Use one isolated, temporary browser. Never export login state."""
 
     def __init__(self):
-        self.socket = None
-        self.pending = {}
-        self.last = 0
-        self.runner = None
+        self.driver = None
+        self.browser = None
+        self.page = None
+        self.lock = asyncio.Lock()
+        self.last = -10
+        self.device = secrets.token_hex(16)
 
-    async def start(self, path: Path, port=29234):
-        if not path.is_file():
-            return
-        match = re.fullmatch(r'const PAIR_KEY = "([a-f0-9]{64})";', path.read_text().strip())
-        if not match:
-            raise ValueError("Invalid auction pairing file")
-        self.key = match[1].encode()
-        app = web.Application()
-        app.router.add_get("/auction", self.connect)
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        await web.TCPSite(self.runner, "127.0.0.1", port).start()
+    def active(self):
+        return self.page is not None and not self.page.is_closed()
+
+    async def open(self):
+        """Open the official auction, leaving authentication to the user."""
+        if os.getenv("MINBOT_LOCAL_AUCTION") != "1":
+            raise AuctionError("로컬 실행 설정에서 MINBOT_LOCAL_AUCTION=1을 켜 주세요.")
+        async with self.lock:
+            try:
+                if self.active():
+                    await self.page.bring_to_front()
+                    if urlsplit(self.page.url).hostname in {
+                        "auction.maplestory.nexon.com", "nxlogin.nexon.com"
+                    }:
+                        return
+                else:
+                    from playwright.async_api import async_playwright
+                    await self.stop()
+                    self.driver = await async_playwright().start()
+                    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
+                               "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                               "HOME", "DISPLAY", "LANG", "COMSPEC"}
+                    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+                    self.browser = await self.driver.chromium.launch(
+                        channel="chrome", headless=False, env=env, chromium_sandbox=True,
+                    )
+                    self.page = await self.browser.new_page(
+                        no_viewport=True, accept_downloads=False
+                    )
+                await self.page.goto(AUCTION + "/", wait_until="domcontentloaded", timeout=20000)
+            except Exception as exc:
+                await self.stop()
+                raise AuctionError("전용 창을 열 수 없어요. PC의 Chrome과 Playwright 설치를 확인해 주세요.") from exc
 
     async def stop(self):
-        if self.socket is not None:
-            await self.socket.close()
-        if self.runner:
-            await self.runner.cleanup()
-
-    def proof(self, text):
-        return hmac.new(self.key, text.encode(), hashlib.sha256).hexdigest()
-
-    async def connect(self, request):
-        if not re.fullmatch(r"chrome-extension://[a-p]{32}", request.headers.get("Origin", "")):
-            raise web.HTTPForbidden()
-        ws = web.WebSocketResponse(max_msg_size=131072, heartbeat=18)
-        await ws.prepare(request)
+        """Close this bot's browser only."""
+        browser, driver = self.browser, self.driver
+        self.page = self.browser = self.driver = None
         try:
-            nonce = await ws.receive_str(timeout=5)
-            if not re.fullmatch(r"[a-f0-9]{32}", nonce):
-                return ws
-            salt = secrets.token_hex(16)
-            await ws.send_json({"salt": salt, "proof": self.proof("bot:" + nonce + salt)})
-            reply = await ws.receive_str(timeout=5)
-            if not hmac.compare_digest(reply.encode(), self.proof("ext:" + nonce + salt).encode()):
-                return ws
-            if self.socket is not None and not self.socket.closed:
-                return ws
-            self.socket = ws
-            while not ws.closed:
-                try:
-                    msg = await ws.receive(timeout=15)
-                except asyncio.TimeoutError:
-                    await ws.send_str("ping")
-                    continue
-                if msg.type != WSMsgType.TEXT:
-                    break
-                data = json.loads(msg.data)
-                if isinstance(data, dict):
-                    future = self.pending.get(data.get("id"))
-                    if future and not future.done():
-                        future.set_result(data)
-        except (ValueError, TypeError, ConnectionError, asyncio.TimeoutError):
-            pass
+            if browser and browser.is_connected():
+                await browser.close()
         finally:
-            if self.socket is ws:
-                self.socket = None
-                for future in self.pending.values():
-                    if not future.done():
-                        future.set_exception(AuctionError("크롬 연결이 끊겼어요."))
-            await ws.close()
-        return ws
+            if driver:
+                await driver.stop()
 
     async def search(self, world, name):
-        if self.socket is None or self.socket.closed:
-            raise AuctionError("이 PC의 크롬에서 민봇 옥션 확장 아이콘을 누르고 웹 옥션에 로그인해 주세요.")
-        if self.pending or time.monotonic() - self.last < 5:
+        """Only run the fixed search on the official auction origin."""
+        if self.lock.locked() or time.monotonic() - self.last < 5:
             raise AuctionError("검색 중이거나 직전 검색 후 5초가 지나지 않았어요.")
-        key = secrets.token_hex(16)
-        future = self.pending[key] = asyncio.get_running_loop().create_future()
-        self.last = time.monotonic()
-        try:
-            await self.socket.send_json({"id": key, "world": world, "name": name})
-            data = await asyncio.wait_for(future, 35)
-        except (asyncio.TimeoutError, ConnectionError, RuntimeError) as exc:
-            raise AuctionError("웹 옥션이 응답하지 않아요. 크롬에서 로그인 상태를 확인해 주세요.") from exc
-        finally:
-            self.pending.pop(key, None)
+        async with self.lock:
+            if not self.active():
+                raise AuctionError("/옥션연결로 전용 크롬 창을 열고 로그인해 주세요.")
+            url = urlsplit(self.page.url)
+            if url.scheme != "https" or url.netloc != "auction.maplestory.nexon.com":
+                raise AuctionError("전용 창에서 넥슨 로그인 후 웹 옥션 캐릭터까지 선택해 주세요.")
+            self.last = time.monotonic()
+            try:
+                data = await asyncio.wait_for(self.page.evaluate(
+                    SEARCH_FILE.read_text(encoding="utf8"),
+                    {"world": world, "name": name, "device": self.device},
+                ), timeout=35)
+            except Exception as exc:
+                raise AuctionError("전용 창에서 웹 옥션 접속 상태를 확인해 주세요.") from exc
         if not isinstance(data.get("items"), list):
             errors = {
                 "login": "웹 옥션에 로그인한 뒤 캐릭터를 선택하고 다시 시도해 주세요.",
