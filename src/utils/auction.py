@@ -18,12 +18,18 @@ class AuctionError(Exception):
     """Safe explanation for the owner."""
 
 
+def profile_directory() -> Path:
+    """Keep the bot's Chrome profile outside the project and ordinary Chrome."""
+    root = os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share"
+    return Path(root) / "Minbot" / "MapleAuction" / "ChromeProfile"
+
+
 class AuctionBridge:
-    """Use one isolated, temporary browser. Never export login state."""
+    """Reuse only the dedicated profile. Chrome manages its own login state."""
 
     def __init__(self):
         self.driver = None
-        self.browser = None
+        self.context = None
         self.page = None
         self.lock = asyncio.Lock()
         self.last = -10
@@ -52,24 +58,26 @@ class AuctionBridge:
                                "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
                                "HOME", "DISPLAY", "LANG", "COMSPEC"}
                     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
-                    self.browser = await self.driver.chromium.launch(
-                        channel="chrome", headless=False, env=env, chromium_sandbox=True,
+                    profile = profile_directory()
+                    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    self.context = await self.driver.chromium.launch_persistent_context(
+                        user_data_dir=profile, channel="chrome", headless=False,
+                        env=env, chromium_sandbox=True, no_viewport=True,
+                        accept_downloads=False,
                     )
-                    self.page = await self.browser.new_page(
-                        no_viewport=True, accept_downloads=False
-                    )
+                    self.page = next(iter(self.context.pages), None) or await self.context.new_page()
                 await self.page.goto(AUCTION + "/", wait_until="domcontentloaded", timeout=20000)
             except Exception as exc:
                 await self.stop()
-                raise AuctionError("전용 창을 열 수 없어요. PC의 Chrome과 Playwright 설치를 확인해 주세요.") from exc
+                raise AuctionError("전용 창을 열 수 없어요. 민봇이 중복 실행 중인지, Chrome과 Playwright가 설치되어 있는지 확인해 주세요.") from exc
 
     async def stop(self):
         """Close this bot's browser only."""
-        browser, driver = self.browser, self.driver
-        self.page = self.browser = self.driver = None
+        context, driver = self.context, self.driver
+        self.page = self.context = self.driver = None
         try:
-            if browser and browser.is_connected():
-                await browser.close()
+            if context:
+                await context.close()
         finally:
             if driver:
                 await driver.stop()

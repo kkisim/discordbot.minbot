@@ -1,4 +1,6 @@
 import os
+import sys
+import threading
 import re
 import unicodedata
 import shutil
@@ -3193,6 +3195,14 @@ if __name__ == "__main__":
             await bot.login(token.strip())
             if bot.user.id != APPLICATION_ID:
                 raise SystemExit("Discord application ID mismatch")
+            if os.getenv("MINBOT_LAUNCHER") == "1":
+                loop = asyncio.get_running_loop()
+
+                def watch_launcher():
+                    if sys.stdin.readline().strip() in ("stop", "") and not loop.is_closed():
+                        asyncio.run_coroutine_threadsafe(bot.close(), loop)
+
+                threading.Thread(target=watch_launcher, daemon=True).start()
             try:
                 await bot.connect()
             finally:

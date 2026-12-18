@@ -1,13 +1,28 @@
 from types import SimpleNamespace
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
 import bot
-from src.utils.auction import AuctionBridge, AuctionError, listing_embed, owner_allowed
+from src.utils.auction import AuctionBridge, AuctionError, listing_embed, owner_allowed, profile_directory
 
 
 class AuctionTests(unittest.IsolatedAsyncioTestCase):
+    def test_dedicated_profile(self):
+        with patch.dict("os.environ", {"LOCALAPPDATA": "private-app-data"}):
+            self.assertEqual(profile_directory(), Path("private-app-data/Minbot/MapleAuction/ChromeProfile"))
+
+    async def test_close_profile_before_driver(self):
+        bridge = AuctionBridge()
+        bridge.context, bridge.driver = AsyncMock(), AsyncMock()
+        context, driver = bridge.context, bridge.driver
+        await bridge.stop()
+        await bridge.stop()
+        context.close.assert_awaited_once()
+        driver.stop.assert_awaited_once()
+        self.assertFalse(bridge.active())
+
     async def test_nonowner_has_no_search_access(self):
         app = SimpleNamespace(team=SimpleNamespace(owner_id=7), owner=SimpleNamespace(id=2))
         self.assertTrue(owner_allowed(app, 7))
