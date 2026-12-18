@@ -3,7 +3,7 @@ import re
 import unicodedata
 import shutil
 from pathlib import Path
-from dotenv import load_dotenv
+import importlib.util
 import asyncio
 import json
 from datetime import datetime, timedelta
@@ -14,14 +14,52 @@ from typing import Dict, List, Any
 from collections import deque
 from urllib.parse import quote
 
+
+def wait_for_dependencies(timeout=120):
+    """Allow a concurrent hosting package install to finish before importing."""
+    required = {"aiohttp": "aiohttp", "discord": "discord.py", "yt_dlp": "yt-dlp",
+                "nacl": "PyNaCl", "davey": "davey"}
+    deadline = time.monotonic() + timeout
+    previous = None
+    while True:
+        importlib.invalidate_caches()
+        missing = [pkg for mod, pkg in required.items() if importlib.util.find_spec(mod) is None]
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            raise SystemExit("requirements.txt 설치 경로와 Python 환경을 확인해 주세요. 누락: " + ", ".join(missing))
+        if missing != previous:
+            print("패키지 설치 대기 중: " + ", ".join(missing), flush=True)
+            previous = missing
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    wait_for_dependencies()
+
 import aiohttp
 import discord
 from discord.ext import commands
 from discord import app_commands
 import yt_dlp
 
-# 메시지 내용 읽기 허용
-load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
+def load_local_settings(path: Path):
+    """Use the host environment directly when there is no local .env file."""
+    if not path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ModuleNotFoundError as exc:
+        if exc.name != "dotenv":
+            raise
+        if not os.getenv("DISCORD_TOKEN"):
+            raise SystemExit(".env 사용 시 python-dotenv 설치가 필요합니다.") from exc
+        logging.warning("python-dotenv 미설치로 .env를 건너뛰고 서버 환경변수를 사용합니다.")
+        return
+    load_dotenv(path, interpolate=False)
+
+
+load_local_settings(Path(__file__).with_name(".env"))
 APPLICATION_ID = int(os.getenv("APPLICATION_ID", "1583421239026786367"))
 
 intents = discord.Intents.default()
