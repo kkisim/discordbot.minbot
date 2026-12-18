@@ -50,14 +50,21 @@ ytdl_opts = {
     "quiet": True,
     "noplaylist": True,
     "default_search": "ytsearch",
-    # SABR 피하기 + JS 런타임 경고 완화용
-    "extractor_args": {
-        "youtube": {
-            "player_client": ["android", "default"]
-        }
-    },
+    "js_runtimes": {"deno": {}, "node": {}},
 }
 ytdl = yt_dlp.YoutubeDL(ytdl_opts)
+search_ytdl = yt_dlp.YoutubeDL({**ytdl_opts, "extract_flat": "in_playlist"})
+
+
+class YouTubeLoginRequired(ValueError):
+    """YouTube declined an unauthenticated playback request."""
+
+
+def playback_error(exc: Exception) -> str:
+    if isinstance(exc, YouTubeLoginRequired):
+        return "YouTube가 서버에 로그인 확인을 요구해 재생할 수 없어요."
+    return "재생에 실패했습니다."
+
 
 # 길드별 재생 대기열과 검색 캐시
 queues: dict[int, deque] = {}
@@ -1197,6 +1204,8 @@ async def extract_stream(url: str):
     try:
         info = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=False))
     except Exception as exc:
+        if "sign in to confirm" in str(exc).lower():
+            raise YouTubeLoginRequired() from exc
         raise ValueError(f"영상 정보를 불러오지 못했습니다.") from exc
 
     try:
@@ -1224,7 +1233,7 @@ async def extract_stream(url: str):
 async def search_tracks(query: str, limit: int = 7):
     loop = asyncio.get_event_loop()
     try:
-        info = await loop.run_in_executor(None, lambda: ytdl.extract_info(f"ytsearch{limit}:{query}", download=False))
+        info = await loop.run_in_executor(None, lambda: search_ytdl.extract_info(f"ytsearch{limit}:{query}", download=False))
     except Exception as exc:
         raise ValueError(f"검색 실패.") from exc
 
@@ -1232,8 +1241,9 @@ async def search_tracks(query: str, limit: int = 7):
     results = []
     for e in entries:
         title = e.get("title") or "제목 없음"
-        url = e.get("webpage_url") or e.get("url")
-        if url:
+        video_id = e.get("id") or ""
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            url = f"https://www.youtube.com/watch?v={video_id}"
             results.append(
                 {
                     "title": title,
@@ -1414,7 +1424,11 @@ class SearchView(discord.ui.View):
             if limit_err:
                 return await interaction.response.send_message(limit_err, ephemeral=True)
 
-            base = results[index]
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                base = await extract_stream(results[index]["url"])
+            except ValueError as exc:
+                return await interaction.followup.send(playback_error(exc), ephemeral=True)
             track = {
                 "title": base.get("title"),
                 "url": base.get("url"),
@@ -1430,10 +1444,10 @@ class SearchView(discord.ui.View):
             queue.append(track)
 
             if voice.is_playing() or voice.is_paused():
-                await interaction.response.send_message(f"대기열에 추가: {track['title']}", ephemeral=True)
+                await interaction.followup.send(f"대기열에 추가: {track['title']}", ephemeral=True)
             else:
                 await start_playback(interaction.guild, voice)
-                await interaction.response.send_message(f"재생 시작: {track['title']}", ephemeral=True)
+                await interaction.followup.send(f"재생 시작: {track['title']}", ephemeral=True)
             await update_panel(interaction.guild, channel=interaction.channel)
             save_state()
         return callback
@@ -1637,7 +1651,7 @@ async def play(ctx, *, url: str):
         clear_search(ctx.guild.id)
         save_state()
     except Exception as exc:
-        return await ctx.send(f"재생에 실패했습니다.")
+        return await ctx.send(playback_error(exc))
 
 
 @bot.command()
@@ -1849,7 +1863,10 @@ async def choose_cmd(ctx, index: int):
     if limit_err:
         return await ctx.send(limit_err)
 
-    track = results[index]
+    try:
+        track = await extract_stream(results[index]["url"])
+    except ValueError as exc:
+        return await ctx.send(playback_error(exc))
     queue = get_queue(ctx.guild.id)
     track = {
         "title": track.get("title"),
@@ -1940,7 +1957,7 @@ async def slash_play(interaction: discord.Interaction, url: str):
         save_state()
     except Exception as exc:
         try:
-            await interaction.followup.send(f"재생에 실패했습니다.", ephemeral=True)
+            await interaction.followup.send(playback_error(exc), ephemeral=True)
         except Exception:
             pass
 
@@ -2148,7 +2165,11 @@ async def slash_choose(interaction: discord.Interaction, index: int):
     if limit_err:
         return await interaction.response.send_message(limit_err, ephemeral=True)
 
-    track = results[index]
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        track = await extract_stream(results[index]["url"])
+    except ValueError as exc:
+        return await interaction.followup.send(playback_error(exc), ephemeral=True)
     queue = get_queue(interaction.guild.id)
     track = {
         "title": track.get("title"),
@@ -2164,9 +2185,10 @@ async def slash_choose(interaction: discord.Interaction, index: int):
     queue.append(track)
 
     if voice.is_playing() or voice.is_paused():
-        await interaction.response.send_message(f"대기열에 추가: {track['title']}", ephemeral=True)
+        await interaction.followup.send(f"대기열에 추가: {track['title']}", ephemeral=True)
     else:
         await start_playback(interaction.guild, voice)
+        await interaction.followup.send("재생 시작", ephemeral=True)
     await update_panel(interaction.guild, channel=interaction.channel)
     save_state()
 
