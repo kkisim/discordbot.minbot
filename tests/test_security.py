@@ -16,10 +16,5 @@ class SecurityTests(unittest.TestCase):
             "https://www.youtube.com/watch?v=abcdefghijk",
         )
 
-    def test_region(self):
-        self.assertEqual(bot.resolve_riot_hosts("KR"), ("kr", "asia"))
-        with self.assertRaises(ValueError):
-            bot.resolve_riot_hosts("example.org/")
-
     def test_mentions(self):
         self.assertEqual(bot.bot.allowed_mentions.to_dict()["parse"], [])

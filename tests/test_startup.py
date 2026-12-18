@@ -8,6 +8,11 @@ import bot
 
 
 class StartupTests(unittest.TestCase):
+    def test_music_only(self):
+        music = set("join leave play stop pause resume skip queue clear panel move remove search choose soundtest".split())
+        self.assertEqual({cmd.name for cmd in bot.tree.get_commands()}, music)
+        self.assertEqual({cmd.name for cmd in bot.bot.commands}, music | {"help", "helpme"})
+
     def test_host_does_not_need_dotenv(self):
         with patch.dict(sys.modules, {"dotenv": None}), patch.dict(
             os.environ, {"DISCORD_TOKEN": "test"}

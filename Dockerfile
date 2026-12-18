@@ -4,6 +4,5 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --create-home minbot && chown minbot /app
 COPY bot.py .
-COPY src/utils/auction.py src/utils/auction_search.js ./src/utils/
 USER minbot
 CMD ["python", "-u", "bot.py"]

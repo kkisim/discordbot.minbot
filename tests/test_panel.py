@@ -1,7 +1,5 @@
 import asyncio
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -80,34 +78,3 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         interaction.delete_original_response.assert_awaited_once()
         interaction.followup.send.assert_not_called()
         self.channel.send.assert_awaited_once()
-
-
-class PriceTests(unittest.IsolatedAsyncioTestCase):
-    def test_world_and_guild_isolation(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(
-            bot, "PRICE_DB", Path(folder) / "prices.sqlite3"
-        ):
-            name, world = bot.parse_auction("루나 몽환의 벨트")
-            self.assertEqual((name, world), ("몽환의 벨트", "루나"))
-            bot.guild_prices(1, name, world, 500)
-            bot.guild_prices(1, name, "베라", 300)
-            self.assertEqual(bot.guild_prices(2, name, ""), [])
-            self.assertEqual(len(bot.guild_prices(1, name, "")), 2)
-            self.assertEqual(bot.guild_prices(1, "몽환의벨트", world)[0][1], 500)
-            self.assertEqual(bot.guild_prices(1, name, world, 0), [])
-            with self.assertRaises(ValueError):
-                bot.parse_auction("루나")
-
-    async def test_provider_world_and_price_validation(self):
-        item = dict(item_name="벨트", world_name="루나", unit_price=300, updated_at=123)
-        rows = [item, dict(item, unit_price=100), dict(item, world_name="베라", unit_price=50),
-                dict(item, unit_price=-1), dict(item, item_name="다른 아이템", unit_price=10)]
-        with patch.object(bot, "PRICE_API", "https://example.org/prices"), patch.object(
-            bot.aiohttp, "ClientSession"
-        ) as session:
-            client = session.return_value.__aenter__.return_value
-            client.get = MagicMock()
-            response = client.get.return_value.__aenter__.return_value
-            response.status = 200
-            response.json = AsyncMock(return_value={"items": rows})
-            self.assertEqual(await bot.external_prices("벨트", "루나"), [("루나", 100, 123)])

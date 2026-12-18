@@ -2,8 +2,4 @@
 !Dockerfile
 !requirements.txt
 !bot.py
-!src/
-!src/utils/
-!src/utils/auction.py
-!src/utils/auction_search.js
 !.dockerignore
